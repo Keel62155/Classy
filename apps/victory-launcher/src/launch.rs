@@ -453,6 +453,7 @@ fn translation_switch(key: &std::ffi::OsStr) -> bool {
         "VICTORY_F16_NEAREST", "VICTORY_HELPER_OWN", "VICTORY_FIRSTLANE_OWN", "VICTORY_FIRST_HALF",
         "VICTORY_STRICT_JOINS", "VICTORY_MESH_OUTPUT_STRICT", "VICTORY_BVH_FENCES", "VICTORY_BVH_BOUNDS",
         "VICTORY_GROUP_SYNC", "VICTORY_SHADER_OPT", "VICTORY_BVH_BUILDER",
+        "VICTORY_SHADER_LOOP_LIMIT",
     ];
     let key = key.to_string_lossy();
     SWITCHES.iter().any(|s| key.eq_ignore_ascii_case(s))
@@ -1073,6 +1074,13 @@ mod tests {
         assert!(translation_switch(OsStr::new("victory_wave64_paired")));
         for other in ["VICTORY_VSYNC", "VICTORY_SKIP_SHADOWS", "VICTORY_RENDER_SCALE", "VICTORY_TEXTURE_DROP_LEVELS"] {
             assert!(!translation_switch(OsStr::new(other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn shader_loop_limit_starts_a_new_shader_warm_up() {
+        for name in ["VICTORY_SHADER_LOOP_LIMIT", "victory_shader_loop_limit"] {
+            assert!(translation_switch(std::ffi::OsStr::new(name)), "{name}");
         }
     }
 
