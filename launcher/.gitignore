@@ -1,0 +1,8 @@
+bin/
+obj/
+*.spv
+*.user
+.vs/
+artifacts/
+app/
+release/

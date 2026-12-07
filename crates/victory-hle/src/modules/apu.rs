@@ -137,6 +137,9 @@ struct State {
     results: VecDeque<ApuResult>,
     commands: u32,
     dequeued: u32,
+    /// What `process` decodes a packet into, kept between packets: the
+    /// sound mixes many short ones and remaking 46 KB each was measurable.
+    pcm: Vec<f32>,
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -210,6 +213,7 @@ pub extern "system" fn XApuConnect(
             results: VecDeque::new(),
             commands: 0,
             dequeued: 0,
+            pcm: Vec::new(),
         }),
     });
     // SAFETY: checked non-null.
@@ -269,7 +273,8 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let decoder = &mut state.streams[stream];
+    let State { streams, pcm, .. } = &mut *state;
+    let decoder = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -300,7 +305,7 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
+                Some(d) => process(d, connection.options, &command, &mut result, pcm),
                 None => result.error = INVALID_STREAM,
             }
         }
@@ -321,8 +326,15 @@ pub extern "system" fn XApuEnqueueCommand(
 }
 
 /// Decodes one packet into the command's output buffer, keeping the frames
-/// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+/// from `first_frame` on, at most `frame_count` of them. `pcm` is scratch the
+/// caller keeps between packets; only the samples the decoder wrote are read.
+fn process(
+    decoder: &mut OpusDecoder,
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+    pcm: &mut Vec<f32>,
+) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -335,8 +347,11 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let samples = MAX_FRAMES * channels;
+    if pcm.len() < samples {
+        pcm.resize(samples, 0.0);
+    }
+    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
@@ -350,21 +365,24 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     let kept = &pcm[first * channels..(first + frames) * channels];
     let bytes = frames * channels * 4;
     if bytes > 0 {
-        // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
-        // writing raw bytes avoids requiring 4-byte alignment on the title's `*mut u8`.
-        let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
         if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
+            // SAFETY: `output` is non-null and holds at least `bytes <=
+            // output_length` bytes; writing raw bytes avoids requiring 4-byte
+            // alignment on the title's `*mut u8`.
+            let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
             let (left, right) = out.split_at_mut(frames * 4);
             let (left, _) = left.as_chunks_mut::<4>();
             let (right, _) = right.as_chunks_mut::<4>();
-            for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
-                left[i] = frame[0].to_le_bytes();
-                right[i] = frame[1].to_le_bytes();
+            for ((l, r), frame) in left.iter_mut().zip(right).zip(kept.as_chunks::<2>().0) {
+                *l = frame[0].to_le_bytes();
+                *r = frame[1].to_le_bytes();
             }
         } else {
-            for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
-                *dst = sample.to_le_bytes();
-            }
+            // The title's platform is little-endian, so an f32's bytes are
+            // already its `to_le_bytes` form: one copy instead of a loop.
+            // SAFETY: as above (`bytes <= output_length`); `kept` and `output`
+            // are exactly `bytes` long and are different allocations.
+            unsafe { std::ptr::copy_nonoverlapping(kept.as_ptr().cast::<u8>(), output, bytes) };
         }
     }
     result.frames = frames as u32;
@@ -540,6 +558,121 @@ mod tests {
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
 
+    /// `packets` Opus packets of `samples` samples a channel from a synthetic
+    /// two-tone signal (`quiet`: silence), encoded as a title's middleware
+    /// would send them.
+    fn tone_packets(channels: usize, samples: usize, packets: usize, quiet: bool) -> Vec<Vec<u8>> {
+        let mut encoder = OpusEncoder::new(48_000, channels, Application::Audio).unwrap();
+        let mut stream = Vec::with_capacity(packets);
+        let mut packet_bytes = vec![0u8; 4000];
+        for packet in 0..packets {
+            let mut pcm = Vec::with_capacity(samples * channels);
+            for i in 0..samples {
+                let t = (packet * samples + i) as f32 / 48_000.0;
+                let left = if quiet {
+                    0.0
+                } else {
+                    (t * 440.0 * std::f32::consts::TAU).sin() * 0.4
+                        + (t * 317.0 * std::f32::consts::TAU).sin() * 0.2
+                };
+                pcm.push(left);
+                if channels == 2 {
+                    pcm.push(if quiet {
+                        0.0
+                    } else {
+                        (t * 523.0 * std::f32::consts::TAU).sin() * 0.35
+                    });
+                }
+            }
+            let n = encoder.encode(&pcm, samples, &mut packet_bytes).unwrap();
+            stream.push(packet_bytes[..n].to_vec());
+        }
+        stream
+    }
+
+    /// What decoding one packet costs through the fast path and the old one
+    /// (`process_reference`), and how much of either is `opus-pure`'s own
+    /// decode: `cargo test --release -p victory-hle --lib opus_decode_bench
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn opus_decode_bench() {
+        use std::time::Instant;
+        const PACKETS: usize = 128;
+        const ROUNDS: usize = 20;
+        for (channels, samples, quiet) in [
+            (1usize, 960usize, false),
+            (2, 960, false),
+            (2, 2880, false),
+            (2, 960, true),
+        ] {
+            let stream = tone_packets(channels, samples, PACKETS, quiet);
+            let time = |old: bool| {
+                let mut decoder = OpusDecoder::new(48_000, channels).unwrap();
+                let mut output = vec![0u8; MAX_FRAMES * channels * 4];
+                let mut result = result();
+                let mut pcm = Vec::new();
+                let mut round = |decoder: &mut OpusDecoder, result: &mut ApuResult| {
+                    for packet in &stream {
+                        let command = Process {
+                            id: id(PROCESS, 0),
+                            pitch_ramp: 0.0,
+                            target_pitch: 1.0,
+                            first_frame: 0,
+                            frame_count: samples as u32,
+                            input_length: packet.len() as u32,
+                            input: packet.as_ptr(),
+                            output_length: (samples * channels * 4) as u32,
+                            output: output.as_mut_ptr(),
+                        };
+                        if old {
+                            process_reference(decoder, 0, &command, result);
+                        } else {
+                            process(decoder, 0, &command, result, &mut pcm);
+                        }
+                    }
+                };
+                round(&mut decoder, &mut result);
+                let start = Instant::now();
+                for _ in 0..ROUNDS {
+                    round(&mut decoder, &mut result);
+                }
+                start.elapsed().as_secs_f64() * 1e6 / (ROUNDS * PACKETS) as f64
+            };
+            let old_us = time(true);
+            let new_us = time(false);
+
+            let mut decoder = OpusDecoder::new(48_000, channels).unwrap();
+            let mut raw_pcm = vec![0f32; MAX_FRAMES * channels];
+            let mut round = |decoder: &mut OpusDecoder| {
+                for packet in &stream {
+                    decoder.decode(packet, MAX_FRAMES, &mut raw_pcm).unwrap();
+                }
+            };
+            round(&mut decoder);
+            let start = Instant::now();
+            for _ in 0..ROUNDS {
+                round(&mut decoder);
+            }
+            let graceful = start.elapsed().as_secs_f64() * 1e6 / (ROUNDS * PACKETS) as f64;
+
+            let start = Instant::now();
+            for _ in 0..ROUNDS * PACKETS {
+                let pcm = vec![0f32; MAX_FRAMES * channels];
+                std::hint::black_box(&pcm);
+            }
+            let buffer_us = start.elapsed().as_secs_f64() * 1e6 / (ROUNDS * PACKETS) as f64;
+            println!(
+                "{} ms {}{}ch: old {old_us:.2} µs/packet, new {new_us:.2} ({:.1} % kept), \
+                 opus-pure {graceful:.2}, buffer {buffer_us:.2}",
+                samples / 48,
+                if quiet { "quiet " } else { "" },
+                channels,
+                new_us / old_us * 100.0,
+            );
+        }
+    }
+
     #[test]
     fn decodes_into_unaligned_output_interleaved_and_deinterleaved() {
         let tone: Vec<f32> = (0..960 * 2)
@@ -673,6 +806,142 @@ mod tests {
                 "expected decoded tone (deinterleaved={deinterleaved}), energy={energy}"
             );
             assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+    }
+
+    /// `process` as it was before the kept buffer and the copy fast path:
+    /// a fresh zeroed buffer per packet, a `to_le_bytes` loop per sample.
+    /// Kept to show the two give the same output bytes.
+    fn process_reference(
+        decoder: &mut OpusDecoder,
+        options: u32,
+        command: &Process,
+        result: &mut ApuResult,
+    ) {
+        let channels = decoder.channels();
+        let (input, input_length) = (command.input, command.input_length);
+        let (output, output_length) = (command.output, command.output_length);
+        result.input = input;
+        result.input_length = input_length;
+        result.output = output;
+        if input.is_null() || output.is_null() || input_length == 0 {
+            result.error = E_INVALIDARG;
+            return;
+        }
+        // SAFETY: the title's packet, as `process` takes it.
+        let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+        let mut pcm = vec![0f32; MAX_FRAMES * channels];
+        let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+            Ok(n) => n,
+            Err(_) => {
+                result.error = BAD_PACKET;
+                return;
+            }
+        };
+        let first = (command.first_frame as usize).min(decoded);
+        let frames = (decoded - first)
+            .min(command.frame_count as usize)
+            .min(output_length as usize / (4 * channels));
+        let kept = &pcm[first * channels..(first + frames) * channels];
+        let bytes = frames * channels * 4;
+        if bytes > 0 {
+            // SAFETY: as `process` makes them.
+            let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
+            if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
+                let (left, right) = out.split_at_mut(frames * 4);
+                let (left, _) = left.as_chunks_mut::<4>();
+                let (right, _) = right.as_chunks_mut::<4>();
+                for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
+                    left[i] = frame[0].to_le_bytes();
+                    right[i] = frame[1].to_le_bytes();
+                }
+            } else {
+                for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
+                    *dst = sample.to_le_bytes();
+                }
+            }
+        }
+        result.frames = frames as u32;
+        result.output_length = bytes as u32;
+    }
+
+    /// The kept decode buffer and the byte copy give exactly the bytes the
+    /// per-packet buffer and the sample loop gave, for every output layout and
+    /// truncation the title asks for, also at an unaligned output pointer.
+    #[test]
+    fn the_kept_decode_buffer_gives_the_same_samples() {
+        for (channels, samples) in [(1usize, 960usize), (2, 960), (2, 2880)] {
+            let stream = tone_packets(channels, samples, 24, false);
+            for options in [0u32, DEINTERLEAVED_OUTPUT] {
+                for (first_frame, frame_count) in [
+                    (0u32, samples as u32),
+                    (100, 300),
+                    (0, 0),
+                    (samples as u32 - 1, 1000),
+                    (samples as u32 + 100, 1000),
+                ] {
+                    let mut old = OpusDecoder::new(48_000, channels).unwrap();
+                    let mut new = OpusDecoder::new(48_000, channels).unwrap();
+                    let mut pcm = Vec::new();
+                    for packet in &stream {
+                        let len = samples * channels * 4;
+                        // One byte in, so the f32s land unaligned: the title's
+                        // output may be at any address.
+                        let mut output_old = vec![0xa5u8; len + 1];
+                        let mut output_new = vec![0xa5u8; len + 1];
+                        let command = |output: *mut u8| Process {
+                            id: id(PROCESS, 0),
+                            pitch_ramp: 0.0,
+                            target_pitch: 1.0,
+                            first_frame,
+                            frame_count,
+                            input_length: packet.len() as u32,
+                            input: packet.as_ptr(),
+                            output_length: len as u32,
+                            output,
+                        };
+                        let mut result_old = result();
+                        let mut result_new = result();
+                        process_reference(
+                            &mut old,
+                            options,
+                            &command(output_old.as_mut_ptr().wrapping_add(1)),
+                            &mut result_old,
+                        );
+                        process(
+                            &mut new,
+                            options,
+                            &command(output_new.as_mut_ptr().wrapping_add(1)),
+                            &mut result_new,
+                            &mut pcm,
+                        );
+                        let described = |r: &ApuResult| (r.error, r.frames, r.output_length);
+                        assert_eq!(described(&result_old), described(&result_new));
+                        assert_eq!(
+                            output_old, output_new,
+                            "channels={channels} samples={samples} options={options} \
+                             first={first_frame} count={frame_count}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// An `ApuResult` as `XApuEnqueueCommand` starts one.
+    fn result() -> ApuResult {
+        ApuResult {
+            id: id(PROCESS, 0),
+            state: 0,
+            state_data: 0,
+            usec: 0,
+            error: S_OK,
+            frames: 0,
+            output_length: 0,
+            output: std::ptr::null_mut(),
+            pitch: 1.0,
+            input_length: 0,
+            input: std::ptr::null(),
         }
     }
 }

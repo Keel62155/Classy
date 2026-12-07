@@ -50,11 +50,6 @@ pub struct Object {
 unsafe impl Sync for Object {}
 
 impl Object {
-    /// The object's function table. (Ported from Neptune.)
-    pub(crate) fn table(&self) -> *const *const () {
-        self.functions
-    }
-
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
             functions: table.0.as_ptr(),
@@ -74,6 +69,22 @@ unsafe impl<const N: usize> Sync for Table<N> {}
 pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The references held on `this` now.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn references(this: This) -> u32 {
+    // SAFETY: `this` is one of our objects.
+    unsafe { &*this }.refs.load(Ordering::Acquire)
+}
+
+/// A reference more to `this` only while it still has one: `false` if it is
+/// being released (its count reached 0). From CuteBooty/victory-8gb (after
+/// fxceless, victory-fork d4a528ba), for [`crate::resource::alias_of`].
+pub(crate) fn add_ref_alive(this: This) -> bool {
+    // SAFETY: `this` is one of our objects, not freed yet.
+    let refs = &unsafe { &*this }.refs;
+    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
 }
 
 pub(crate) extern "system" fn release(this: This) -> u32 {

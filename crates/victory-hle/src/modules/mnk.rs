@@ -28,6 +28,89 @@ const BUTTONS: &[(&str, u32)] = &[
 ];
 const AXES: [&str; 6] = ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp"];
 
+/// The mouse wheel as two pseudo virtual keys. Real keyboards have no VK 0x0E or 0x0F (both
+/// unassigned, above the mouse buttons 0x01-0x06), so they cannot collide with a key.
+const WHEEL_UP: u8 = 0x0E;
+const WHEEL_DOWN: u8 = 0x0F;
+/// One wheel notch, as `WM_MOUSEWHEEL` counts (`WHEEL_DELTA`).
+const WHEEL_DELTA: i32 = 120;
+/// A notch presses its pseudo key this long, then lets go for `WHEEL_GAP_MS`: a few polls of
+/// a title that reads the pad once a frame, so a press is not missed, and notches queued
+/// behind each other are separate presses.
+const WHEEL_PULSE_MS: u64 = 70;
+const WHEEL_GAP_MS: u64 = 40;
+/// Notches waiting to be pressed, at most: a wild spin is not played back for seconds.
+const WHEEL_QUEUE_MAX: usize = 16;
+
+/// Turns wheel deltas into key presses. A wheel has no held state, so each whole notch is one
+/// short press of its pseudo key, played one after another.
+#[derive(Default)]
+struct Wheel {
+    /// Delta short of a whole notch (smooth-scroll wheels and touchpads send fractions).
+    rest: i32,
+    queue: std::collections::VecDeque<u8>,
+    /// The key being pressed, and until when (ms).
+    now: Option<(u8, u64)>,
+    /// No new press before this time (ms).
+    free_at: u64,
+}
+
+impl Wheel {
+    /// Takes a wheel delta (positive: away from the user, up) and queues the notches it completes.
+    /// A turn the other way drops what was left of the first.
+    fn scroll(&mut self, delta: i32) {
+        if delta != 0 && self.rest != 0 && (delta < 0) != (self.rest < 0) {
+            self.rest = 0;
+        }
+        self.rest = self.rest.saturating_add(delta);
+        let key = if self.rest > 0 { WHEEL_UP } else { WHEEL_DOWN };
+        let n = (self.rest / WHEEL_DELTA).unsigned_abs() as usize;
+        self.rest %= WHEEL_DELTA;
+        for _ in 0..n {
+            if self.queue.len() < WHEEL_QUEUE_MAX {
+                self.queue.push_back(key);
+            }
+        }
+    }
+
+    /// The pseudo key pressed at time `ms` (rising), if any.
+    fn poll(&mut self, ms: u64) -> Option<u8> {
+        if let Some((key, until)) = self.now {
+            if ms < until {
+                return Some(key);
+            }
+            self.now = None;
+            self.free_at = until + WHEEL_GAP_MS;
+        }
+        if ms >= self.free_at
+            && let Some(key) = self.queue.pop_front()
+        {
+            self.now = Some((key, ms + WHEEL_PULSE_MS));
+            return Some(key);
+        }
+        None
+    }
+}
+
+fn wheel() -> std::sync::MutexGuard<'static, Wheel> {
+    static WHEEL: OnceLock<Mutex<Wheel>> = OnceLock::new();
+    WHEEL
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// A `WM_MOUSEWHEEL` delta from the window procedure. Only counted while mouse and keyboard
+/// are on, the game window has the focus and F1 is closed.
+pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
+    if enabled()
+        && !victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed)
+        && unsafe { wm::GetForegroundWindow() } == hwnd
+    {
+        wheel().scroll(delta);
+    }
+}
+
 struct Bindings {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 6],
@@ -50,6 +133,8 @@ fn key(name: &str) -> Option<u8> {
         "MOUSE3" => 4,
         "MOUSE4" => 5,
         "MOUSE5" => 6,
+        "WHEELUP" => WHEEL_UP,
+        "WHEELDOWN" => WHEEL_DOWN,
         "BACKSPACE" => 8,
         "TAB" => 9,
         "ENTER" => 13,
@@ -110,10 +195,6 @@ fn parse(file: &str) -> Result<Bindings, String> {
 }
 
 fn load() -> Option<Bindings> {
-    // `VICTORY_MNK=0`: mouse and keyboard off (the launcher's Options page).
-    if std::env::var("VICTORY_MNK").is_ok_and(|v| v.trim() == "0") {
-        return None;
-    }
     let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
     match std::fs::read_to_string(file)
         .map_err(|e| e.to_string())
@@ -130,26 +211,53 @@ fn load() -> Option<Bindings> {
 /// The bindings, read again each time F1's KEY BINDINGS wrote the file
 /// (`victory_gpu::MNK_BINDINGS_CHANGED`); a file that no longer reads keeps the last ones.
 fn config() -> Option<Arc<Bindings>> {
-    static CONFIG: Mutex<(u64, Option<Option<Arc<Bindings>>>)> = Mutex::new((0, None));
+    static CONFIG: Mutex<(u32, Option<Option<Arc<Bindings>>>)> = Mutex::new((0, None));
     let changed = victory_gpu::MNK_BINDINGS_CHANGED.load(Relaxed);
     let mut c = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-    match &c.1 {
-        None => *c = (changed, Some(load().map(Arc::new))),
-        Some(Some(_)) if c.0 != changed => {
-            c.0 = changed;
+    refresh(&mut c, changed, load)
+}
+
+/// [`config`]'s rule: `state` is the write count last read at and what was read (`None`: not
+/// yet). The file is read the first time, then again whenever the count moved since, also
+/// after a file that did not read: a typo in `bindings.ini` turned mouse and keyboard off at
+/// the start, and KEY BINDINGS, which writes the line picked over it ("USED AT ONCE"), was
+/// never read again until a restart. A file that no longer reads keeps the last bindings.
+fn refresh<B>(state: &mut (u32, Option<Option<Arc<B>>>), changed: u32, load: impl FnOnce() -> Option<B>) -> Option<Arc<B>> {
+    match &state.1 {
+        None => *state = (changed, Some(load().map(Arc::new))),
+        Some(_) if state.0 != changed => {
+            state.0 = changed;
             if let Some(b) = load() {
-                c.1 = Some(Some(Arc::new(b)));
+                state.1 = Some(Some(Arc::new(b)));
             }
         }
         _ => {}
     }
-    c.1.clone().flatten()
+    state.1.clone().flatten()
 }
 
 pub(crate) fn enabled() -> bool {
     config().is_some()
 }
 
+/// The first key bound to the bindings.ini name `name`, for the prompt keycaps; without
+/// bindings, the stand-in pad's key.
+pub(crate) fn first_key(name: &str) -> Option<u8> {
+    let bit = BUTTONS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|&(_, bit)| bit);
+    let axis = AXES.iter().position(|a| a.eq_ignore_ascii_case(name));
+    let Some(b) = config() else {
+        return match (bit, axis) {
+            (Some(bit), _) => super::FALLBACK_BUTTONS.iter().find(|(_, b)| *b == bit).map(|&(k, _)| k),
+            (_, Some(i)) => Some([b'Z', b'C', b'A', b'D', b'S', b'W'][i]),
+            _ => None,
+        };
+    };
+    match (bit, axis) {
+        (Some(bit), _) => b.buttons.iter().find(|(_, x)| *x == bit).map(|&(k, _)| k),
+        (_, Some(i)) => b.axes[i].first().copied(),
+        _ => None,
+    }
+}
 #[derive(Default)]
 struct Mouse {
     window: usize,
@@ -157,59 +265,56 @@ struct Mouse {
     stick: [f32; 2],
     last: Option<Instant>,
     last_motion: Option<Instant>,
-    reference: Option<(bool, [i32; 2])>,
+    centered: bool,
 }
 fn mouse() -> std::sync::MutexGuard<'static, Mouse> {
     static STATE: OnceLock<Mutex<Mouse>> = OnceLock::new();
-    STATE.get_or_init(Default::default).lock().unwrap()
+    STATE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // Sample cursor displacement on the input polling thread, independently of frame delivery.
-fn cursor_sample(hwnd: HWND, capture: bool) -> Option<([i32; 2], [i32; 2])> {
+fn recenter(hwnd: HWND, centered: bool) -> Option<[i32; 2]> {
     let mut rect = RECT::default();
     let mut cursor = POINT::default();
     unsafe {
         if wm::GetClientRect(hwnd, &mut rect) == 0 || rect.right <= 0 || rect.bottom <= 0 {
             return None;
         }
-        let mut origin = POINT::default();
-        if windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin) == 0
+        let mut top_left = POINT { x: 0, y: 0 };
+        let mut bottom_right = POINT {
+            x: rect.right,
+            y: rect.bottom,
+        };
+        if windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut top_left) == 0
+            || windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut bottom_right) == 0
             || wm::GetCursorPos(&mut cursor) == 0
             || wm::GetForegroundWindow() != hwnd
         {
             return None;
         }
-        let position = [cursor.x, cursor.y];
-        if capture {
-            let center = [origin.x + rect.right / 2, origin.y + rect.bottom / 2];
-            if position != center && wm::SetCursorPos(center[0], center[1]) == 0 {
-                return None;
-            }
-            return Some((position, center));
+        // Do not pull the cursor from the title bar or outside the client area
+        // before mouse look is already centered.
+        if !centered
+            && (cursor.x < top_left.x
+                || cursor.x >= bottom_right.x
+                || cursor.y < top_left.y
+                || cursor.y >= bottom_right.y)
+        {
+            return None;
         }
-        let inside = cursor.x >= origin.x && cursor.x < origin.x + rect.right
-            && cursor.y >= origin.y && cursor.y < origin.y + rect.bottom;
-        inside.then_some((position, position))
+        let center = POINT {
+            x: top_left.x + (bottom_right.x - top_left.x) / 2,
+            y: top_left.y + (bottom_right.y - top_left.y) / 2,
+        };
+        let delta = [cursor.x - center.x, cursor.y - center.y];
+        if delta != [0, 0] && wm::SetCursorPos(center.x, center.y) == 0 {
+            return None;
+        }
+        Some(delta)
     }
 }
 
 impl Mouse {
-    fn displacement(&mut self, capture: bool, sample: Option<([i32; 2], [i32; 2])>) -> [i32; 2] {
-        let previous = self.reference.take();
-        let Some((position, next_reference)) = sample else {
-            return [0, 0];
-        };
-        self.reference = Some((capture, next_reference));
-        match previous {
-            Some((mode, reference)) if mode == capture => {
-                // In capture mode the previous warp may be followed by a window move.
-                let origin = if capture { next_reference } else { reference };
-                [position[0] - origin[0], position[1] - origin[1]]
-            }
-            _ => [0, 0],
-        }
-    }
-
     fn update_look(&mut self, delta: [i32; 2], now: Instant, elapsed: Duration, sensitivity: f32) {
         if delta != [0, 0] {
             self.last_motion = Some(now);
@@ -246,9 +351,10 @@ impl Mouse {
 pub(super) fn sample() -> Option<PadState> {
     let b = config()?;
     let mut m = mouse();
-    // F1 open: the mouse is left free and no key reaches the game.
+    // F1 open or window being dragged/resized: leave the cursor free.
     if victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) {
         *m = Mouse::default();
+        *wheel() = Wheel::default();
         return Some(PadState::default());
     }
     let hwnd = unsafe { wm::GetForegroundWindow() };
@@ -256,7 +362,13 @@ pub(super) fn sample() -> Option<PadState> {
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if hwnd.is_null() || pid != std::process::id() {
         *m = Mouse::default();
-        return Some(PadState::default());
+        *wheel() = Wheel::default();
+        let scripted = super::scripted_keys();
+        return Some(if scripted.is_empty() {
+            PadState::default()
+        } else {
+            keyboard_pad(&b, &scripted, None, [0.0; 2], false)
+        });
     }
     if m.window != hwnd as usize {
         *m = Mouse {
@@ -269,25 +381,39 @@ pub(super) fn sample() -> Option<PadState> {
         .last
         .map_or(Duration::from_millis(8), |last| now.duration_since(last));
     if elapsed >= Duration::from_millis(8) {
-        // Mouse capture off (F1): the mouse does not steer the camera; the pointer
-        // is the player's, over the game window too. Keys still reach the game.
-        if victory_gpu::mouse_capture_enabled() {
-            let delta = m.displacement(true, cursor_sample(hwnd, true));
-            m.update_look(delta, now, elapsed, b.sensitivity);
+        let displacement = recenter(hwnd, m.centered);
+        let delta = if m.centered {
+            displacement.unwrap_or_default()
         } else {
-            m.reference = None;
-            m.velocity = [0.0, 0.0];
-            m.stick = [0.0, 0.0];
-            m.last_motion = None;
+            [0, 0]
+        };
+        m.centered = displacement.is_some();
+        if delta != [0, 0] {
+            super::LAST_USED.store(super::USED_KBM, Relaxed);
         }
+        m.update_look(delta, now, elapsed, b.sensitivity);
         m.last = Some(now);
     }
-    let held = |vk: u8| (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
+    static START: OnceLock<Instant> = OnceLock::new();
+    let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
+    let wheel_key = wheel().poll(ms);
+    // The scripted keys (`VICTORY_KEYS`, `VICTORY_KEYS_FILE`; a testing aid) count as held.
+    Some(keyboard_pad(&b, &super::scripted_keys(), wheel_key, m.stick, true))
+}
+
+fn keyboard_pad(b: &Bindings, scripted: &[u8], wheel_key: Option<u8>, stick: [f32; 2], focused: bool) -> PadState {
+    let held = |vk: u8| match vk {
+        WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
+        _ => scripted.contains(&vk) || (focused && unsafe { GetAsyncKeyState(vk.into()) } < 0),
+    };
+    if [1, 2, 4, 5, 6].into_iter().any(held) {
+        super::LAST_USED.store(super::USED_KBM, Relaxed);
+    }
     let axes = b
         .axes
         .each_ref()
         .map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
-    Some(PadState {
+    PadState {
         buttons: b
             .buttons
             .iter()
@@ -297,29 +423,14 @@ pub(super) fn sample() -> Option<PadState> {
         right_trigger: axes[1],
         left_x: axes[3] - axes[2],
         left_y: axes[5] - axes[4],
-        right_x: m.stick[0],
-        right_y: m.stick[1],
-    })
+        right_x: stick[0],
+        right_y: stick[1],
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn cursor_motion_resets_on_mode_switch_and_window_exit() {
-        let mut mouse = Mouse::default();
-        let free = |position| Some((position, position));
-        assert_eq!(mouse.displacement(false, free([10, 10])), [0, 0]);
-        assert_eq!(mouse.displacement(false, free([12, 7])), [2, -3]);
-        assert_eq!(mouse.displacement(false, None), [0, 0]);
-        assert_eq!(mouse.displacement(false, free([40, 40])), [0, 0]);
-
-        let centered = |position| Some((position, [100, 100]));
-        assert_eq!(mouse.displacement(true, centered([40, 40])), [0, 0]);
-        assert_eq!(mouse.displacement(true, centered([101, 98])), [1, -2]);
-        assert_eq!(mouse.displacement(false, free([100, 100])), [0, 0]);
-    }
-
     #[test]
     fn continuous_motion_and_release() {
         let mut m = Mouse::default();
@@ -345,5 +456,82 @@ mod tests {
         assert_eq!(b.axes[0], [2]);
         assert!(b.buttons.contains(&(b'F', Y)));
         assert!(parse("RT=NotAKey").is_err());
+    }
+
+    #[test]
+    fn scripted_pad_works_without_accepting_background_keyboard_input() {
+        let b = parse(include_str!("../../../../bindings.ini")).unwrap();
+        let pad = keyboard_pad(&b, &[0x0d, b'W'], None, [0.0; 2], false);
+        assert_eq!(pad.buttons, A);
+        assert_eq!(pad.left_y, 1.0);
+        let idle = keyboard_pad(&b, &[], None, [0.0; 2], false);
+        assert_eq!(idle.buttons, 0);
+        assert_eq!(idle.left_y, 0.0);
+    }
+
+    /// A file that did not read at the start is read again once KEY BINDINGS wrote it, not
+    /// only one that did; without a write it is not read again, and a write that no longer
+    /// reads keeps the last bindings.
+    #[test]
+    fn bindings_are_read_again_after_a_write_even_after_a_file_that_did_not_read() {
+        let mut state = (0, None);
+        assert!(refresh(&mut state, 0, || parse("RT = LeftClick").ok()).is_none(), "a typo: off");
+        assert!(refresh(&mut state, 0, || -> Option<Bindings> { panic!("read again with no write") }).is_none());
+        // KEY BINDINGS set the line: read again, and in use at once
+        let fixed = refresh(&mut state, 1, || parse("RT = Mouse1").ok()).expect("read again after the write");
+        assert_eq!(fixed.axes[1], [1]);
+        // a later write that does not read keeps them
+        let kept = refresh(&mut state, 2, || parse("RT = LeftClick").ok()).expect("the last bindings kept");
+        assert_eq!(kept.axes[1], [1]);
+        assert!(refresh(&mut state, 2, || -> Option<Bindings> { panic!("read again with no write") }).is_some());
+    }
+
+    #[test]
+    fn wheel_names_parse_and_bind() {
+        let b = parse(
+            "DpadUp = Up, WheelUp
+DpadDown = wheeldown",
+        )
+        .unwrap();
+        assert!(b.buttons.contains(&(WHEEL_UP, UP)));
+        assert!(b.buttons.contains(&(WHEEL_DOWN, DOWN)));
+        assert!(b.buttons.contains(&(38, UP)));
+        // No real key is 0x0E or 0x0F.
+        assert!(key("0x0E").is_some_and(|v| v == WHEEL_UP));
+    }
+
+    #[test]
+    fn wheel_notch_is_one_pulse_then_gap() {
+        let mut w = Wheel::default();
+        w.scroll(120);
+        assert_eq!(w.poll(1000), Some(WHEEL_UP));
+        assert_eq!(w.poll(1069), Some(WHEEL_UP));
+        assert_eq!(w.poll(1070), None);
+        w.scroll(-240);
+        // Two queued notches are two presses, with a gap between.
+        assert_eq!(w.poll(1080), None);
+        assert_eq!(w.poll(1110), Some(WHEEL_DOWN));
+        assert_eq!(w.poll(1179), Some(WHEEL_DOWN));
+        assert_eq!(w.poll(1180), None);
+        assert_eq!(w.poll(1219), None);
+        assert_eq!(w.poll(1220), Some(WHEEL_DOWN));
+        assert_eq!(w.poll(1290), None);
+        assert_eq!(w.poll(2000), None);
+    }
+
+    #[test]
+    fn wheel_fractions_add_up_and_reversal_drops_them() {
+        let mut w = Wheel::default();
+        w.scroll(60);
+        assert_eq!(w.poll(0), None);
+        w.scroll(60);
+        assert_eq!(w.poll(0), Some(WHEEL_UP));
+        let mut w = Wheel::default();
+        w.scroll(100);
+        w.scroll(-100);
+        assert_eq!(w.poll(0), None);
+        let mut w = Wheel::default();
+        w.scroll(120 * 100);
+        assert_eq!(w.queue.len(), WHEEL_QUEUE_MAX);
     }
 }

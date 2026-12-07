@@ -57,29 +57,11 @@ static LANDED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 pub(crate) struct Owner {
     bits: AtomicU8,
     refreshes: AtomicU64,
-    /// Submissions prepared when the copy was made ([`submission_prepared`]).
-    born: AtomicU64,
-}
-
-/// Submissions prepared so far (`crate::host`, when a submission decides
-/// whether to settle the flights in the air).
-static PREPARED: AtomicU64 = AtomicU64::new(0);
-
-/// A submission is being prepared: its number (from 1).
-pub(crate) fn submission_prepared() -> u64 {
-    PREPARED.fetch_add(1, Relaxed) + 1
 }
 
 impl Owner {
-    /// Submissions prepared when the copy was made: no submission up to that
-    /// one can name it.
-    pub(crate) fn born(&self) -> u64 {
-        self.born.load(Relaxed)
-    }
-
     /// A copy of `len` bytes of title memory was made.
     pub(crate) fn made(&self, len: u64) {
-        self.born.store(PREPARED.load(Relaxed), Relaxed);
         if on() {
             COPIES[0].fetch_add(1, Relaxed);
             BYTES[0].fetch_add(len, Relaxed);
@@ -117,7 +99,7 @@ impl Owner {
     /// A refresh copied `bytes` the title had changed (the first refresh fills
     /// the copy: not counted as a CPU write).
     pub(crate) fn refreshed(&self, len: u64, bytes: u64) {
-        if !on() {
+        if !on() || bytes == 0 {
             return;
         }
         let first = self.refreshes.fetch_add(1, Relaxed) == 0;
@@ -162,14 +144,14 @@ pub(crate) fn bar_copies() -> bool {
     on() && bar_most() > 0
 }
 
-/// The most bytes of such copies at once (`VICTORY_PC_MEMORY_BAR_MB`, 2048:
+/// The most bytes of such copies at once (`VICTORY_PC_MEMORY_BAR_MB`, default 0, capped at 2048:
 /// with step 2c the copies of the CPU-only bulk come here, about 2.3 GB, out
 /// of the card copies' own room; a fifth of the card's budget stays free
 /// either way).
 fn bar_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_PC_MEMORY_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2048) << 20
+        std::env::var("VICTORY_PC_MEMORY_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(2048) << 20
     })
 }
 
@@ -180,10 +162,15 @@ static BAR_REFRESHED: AtomicU64 = AtomicU64::new(0);
 static BAR_LANDED: AtomicU64 = AtomicU64::new(0);
 static BAR_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+fn reserve_bar_bytes(used: &AtomicU64, size: u64, limit: u64) -> bool {
+    used.fetch_update(Relaxed, Relaxed, |current| {
+        current.checked_add(size).filter(|&next| next <= limit)
+    }).is_ok()
+}
+
 /// Takes room for a copy of `size` bytes; false at the most.
 pub(crate) fn bar_take(size: u64) -> bool {
-    if BAR_LIVE[0].fetch_add(size, Relaxed) + size > bar_most() {
-        BAR_LIVE[0].fetch_sub(size, Relaxed);
+    if !reserve_bar_bytes(&BAR_LIVE[0], size, bar_most()) {
         bar_refused(size);
         return false;
     }
@@ -241,7 +228,7 @@ pub(crate) fn bar_landed(bytes: u64) {
 /// Whether step 2b is on (with step 2; `VICTORY_PC_MEMORY_BAR_FIRST`, on).
 pub(crate) fn bar_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    bar_copies() && *ON.get_or_init(|| std::env::var_os("VICTORY_PC_MEMORY_BAR_FIRST").is_none_or(|v| v != "0"))
+    bar_copies() && *ON.get_or_init(|| std::env::var_os("VICTORY_PC_MEMORY_BAR_FIRST").is_some_and(|v| v == "1"))
 }
 
 /// Blocks of 64 KiB of title memory below this address are marked; above it a
@@ -261,7 +248,7 @@ const WRITTEN: usize = 0;
 const PLACED: usize = 1;
 
 fn blocks(at: usize, len: usize) -> std::ops::Range<usize> {
-    (at >> BLOCK_SHIFT)..((at + len.max(1) - 1) >> BLOCK_SHIFT) + 1
+    (at >> BLOCK_SHIFT)..((at.saturating_add(len.saturating_sub(1))) >> BLOCK_SHIFT) + 1
 }
 
 fn set(which: usize, at: usize, len: usize) {
@@ -330,7 +317,7 @@ pub(crate) fn bar_placed(at: usize, len: usize, copied: bool) {
 // its length (`place.rs`), and one a list could not place settles the flights
 // first (`host.rs` `late_blocked`): the marks are not needed for order. So
 // such buffers go to card memory the CPU writes as well
-// (`VICTORY_PC_MEMORY_BAR_COPIED`, on with step 2b; `0`: 2b's marks again).
+// (`VICTORY_PC_MEMORY_BAR_COPIED=1`, requires step 2b).
 // What it costs: a title copy into such a copy is a declared GPU write, and
 // its landing compares the copy's bytes, read back over the bus (the step 2b
 // line's "on the card at their place").
@@ -338,7 +325,7 @@ pub(crate) fn bar_placed(at: usize, len: usize, copied: bool) {
 /// Whether step 2c is on.
 pub(crate) fn bar_copied() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    bar_first() && *ON.get_or_init(|| std::env::var_os("VICTORY_PC_MEMORY_BAR_COPIED").is_none_or(|v| v != "0"))
+    bar_first() && *ON.get_or_init(|| std::env::var_os("VICTORY_PC_MEMORY_BAR_COPIED").is_some_and(|v| v == "1"))
 }
 
 /// Of the step-2b copies, those placed by step 2c.
@@ -434,17 +421,16 @@ mod tests {
     /// Room is taken up to the most and given back.
     #[test]
     fn bar_room_stops_at_the_most_and_comes_back() {
-        let most = bar_most();
-        assert_eq!(most, 2048 << 20, "VICTORY_PC_MEMORY_BAR_MB is not set in tests");
-        let half = most / 2;
-        assert!(bar_take(half));
-        assert!(bar_take(half));
-        assert!(!bar_take(1 << 16), "over the most");
-        bar_gone(half);
-        assert!(bar_take(1 << 16));
-        bar_gone(1 << 16);
-        bar_gone(half);
-        assert_eq!(BAR_LIVE[0].load(Relaxed), 0);
+        let used = AtomicU64::new(0);
+        let limit = 2 << 20;
+        let half = limit / 2;
+        assert!(!reserve_bar_bytes(&used, 1 << 16, 0));
+        assert!(reserve_bar_bytes(&used, half, limit));
+        assert!(reserve_bar_bytes(&used, half, limit));
+        assert!(!reserve_bar_bytes(&used, 1 << 16, limit));
+        used.fetch_sub(half, Relaxed);
+        assert!(reserve_bar_bytes(&used, 1 << 16, limit));
+        assert_eq!(used.load(Relaxed), half + (1 << 16));
     }
 
     /// Classes only grow, and a copy's count moves with it.

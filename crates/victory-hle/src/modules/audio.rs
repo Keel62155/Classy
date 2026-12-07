@@ -325,11 +325,78 @@ const INPUT_INVALID: u32 = 4;
 
 struct Voice {
     decoder: Option<xma::Decoder>,
-    pcm: VecDeque<i16>,
+    pcm: Pcm,
+    /// The decoder's samples of the current frame, kept between frames: a
+    /// voice makes one every 10.7 ms, and a fresh `Vec` for each was one of
+    /// the allocations this path did per frame.
+    frame: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
     trace: Trace,
+}
+
+/// Decoded samples a voice has made and the ring has not taken, per channel
+/// and interleaved, with a read position. A flat buffer, because the ring
+/// takes them 128 samples at a time: `VecDeque`'s per-sample `pop_front` was
+/// most of the ring write's cost.
+struct Pcm {
+    samples: Vec<i16>,
+    start: usize,
+}
+
+impl Pcm {
+    fn new() -> Pcm {
+        Pcm {
+            samples: Vec::new(),
+            start: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.samples.len() - self.start
+    }
+
+    fn is_empty(&self) -> bool {
+        self.start == self.samples.len()
+    }
+
+    fn extend(&mut self, from: &[i16]) {
+        self.samples.extend_from_slice(from);
+    }
+
+    /// Writes one output block, zeros where there is nothing left to write,
+    /// and gives the loudest sample written.
+    fn take_block(&mut self, out: &mut [u8]) -> i16 {
+        debug_assert_eq!(out.len(), BLOCK_BYTES);
+        let have = self.len().min(SAMPLES_PER_BLOCK);
+        let block = &self.samples[self.start..self.start + have];
+        let peak = block.iter().map(|&s| s.saturating_abs()).max().unwrap_or(0);
+        let bytes = have * 2;
+        // SAFETY: an i16 is two little-endian bytes on the title's platform,
+        // so the block's bytes are its samples'; `out` holds BLOCK_BYTES.
+        unsafe {
+            std::ptr::copy_nonoverlapping(block.as_ptr().cast::<u8>(), out.as_mut_ptr(), bytes);
+        }
+        out[bytes..].fill(0);
+        self.start += have;
+        self.trim();
+        peak
+    }
+
+    /// Moves what is left to the front once half the buffer is spent, so a
+    /// stream that stays ahead does not grow it for good.
+    fn trim(&mut self) {
+        if self.start == self.samples.len() {
+            self.samples.clear();
+            self.start = 0;
+        } else if self.start >= 4096 && self.start * 2 >= self.samples.len() {
+            let left = self.samples.len() - self.start;
+            self.samples.copy_within(self.start.., 0);
+            self.samples.truncate(left);
+            self.start = 0;
+        }
+    }
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -424,7 +491,8 @@ impl Xma {
         dump_input(index, context);
         *slot = Some(Voice {
             decoder: None,
-            pcm: VecDeque::new(),
+            pcm: Pcm::new(),
+            frame: Vec::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -516,6 +584,11 @@ fn pump(context: Context, voice: &mut Voice) {
     if size == 0 {
         return;
     }
+    // The ring is one span of the APU heap, so it is found once a pass
+    // instead of once a block. If the heap cannot give the whole of it, or
+    // the title moves it mid-pass, each block is looked up as before.
+    let base = context.get(7);
+    let mut ring = heap_bytes(base, size as usize * BLOCK_BYTES);
     while context.field(1, 31, 1) == 1 {
         // A skipped frame or an input boundary can advance the decoder without
         // producing samples. Publish only complete blocks, except the final
@@ -532,15 +605,19 @@ fn pump(context: Context, voice: &mut Voice) {
         // The write block is the title's too: taken modulo the ring before
         // the first write, which would otherwise land past the ring's end.
         let write = context.field(0, 27, 5) % size;
-        let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
-        let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+        let output_apu = context.get(7);
+        let address = output_apu as usize + write as usize * BLOCK_BYTES;
+        let out = match &mut ring {
+            Some(ring) if output_apu == base => {
+                Some(&mut ring[write as usize * BLOCK_BYTES..(write as usize + 1) * BLOCK_BYTES])
+            }
+            _ => heap_bytes(address as u32, BLOCK_BYTES),
+        };
+        let Some(out) = out else {
             return;
         };
-        for pair in out.as_chunks_mut::<2>().0 {
-            let sample = voice.pcm.pop_front().unwrap_or(0);
-            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-            pair.copy_from_slice(&sample.to_le_bytes());
-        }
+        let peak = voice.pcm.take_block(out);
+        voice.trace.peak = voice.trace.peak.max(peak);
         voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);
@@ -577,9 +654,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                voice.frame.clear();
+                decoder.flush(&mut voice.frame);
+                voice.pcm.extend(&voice.frame);
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -612,9 +689,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    voice.frame.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut voice.frame) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -635,7 +712,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let looping = loops > 0 && ends_loop;
     if looping {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-        pcm.truncate(keep);
+        voice.frame.truncate(keep);
         next = context.field(3, 0, 26) as usize;
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
@@ -643,9 +720,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     // What is still to skip is this frame's (the stream's first, or a
     // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = (voice.skip * channels).min(voice.frame.len());
     voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.pcm.extend(&voice.frame[skip..]);
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
@@ -691,10 +768,26 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    // `VICTORY_XMA_REFILL=0` (on by default; VIctory-AMD-UM
+                    // d9e733f8): this thread above the GPU submitting and
+                    // helper threads, so that high CPU load at low frame
+                    // rates does not starve the rings' refills (sound cut
+                    // out), and a pass every 1 ms. A 256-byte output block
+                    // lasts 2.7 ms at 48 kHz mono, 1.33 ms in stereo. Off: the
+                    // old 2 ms at normal priority.
+                    let refill = std::env::var_os("VICTORY_XMA_REFILL").is_none_or(|v| v != "0");
+                    #[cfg(windows)]
+                    if refill {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                        };
+                        // SAFETY: sets only this audio decoder thread's priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                    }
+                    let park = std::time::Duration::from_millis(if refill { 1 } else { 2 });
                     loop {
                         xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        std::thread::park_timeout(park);
                     }
                 })
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
@@ -952,6 +1045,541 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `packets` packets, each three silent frames of 512 samples with a
+    /// fixed layout, as `silent_stream` makes them.
+    fn silent_packets(packets: usize) -> Vec<u8> {
+        let mut data = vec![0xffu8; packets * xma::PACKET_BYTES];
+        let mut put = |at: usize, value: u32, width: usize| {
+            for i in 0..width {
+                let (p, bit) = (at + i, (value >> (width - 1 - i)) & 1);
+                data[p / 8] = (data[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
+            }
+        };
+        for packet in 0..packets {
+            let base = packet * xma::PACKET_BYTES * 8;
+            put(base, 3 << 26, 32);
+            for frame in 0..3 {
+                let at = base + 32 + frame * 31;
+                put(at, 31, 15); // length
+                put(at + 15, 0b10, 2); // fixed layout, one 512-sample subframe
+                put(at + 17, 0, 8 + 1 + 3 + 2); // gain, no trim, empty subframe
+            }
+        }
+        data
+    }
+
+    /// The old voice state: a `VecDeque` of samples drained one at a time,
+    /// and no kept frame buffer.
+    struct VoiceRef {
+        decoder: Option<xma::Decoder>,
+        pcm: VecDeque<i16>,
+        skip: usize,
+        ended: bool,
+        trace: Trace,
+    }
+
+    fn trace() -> Trace {
+        Trace {
+            since: Instant::now(),
+            produced: 0,
+            taken: 0,
+            takes: 0,
+            partial_takes: 0,
+            frames: 0,
+            bad_frames: 0,
+            peak: 0,
+            ended_ms: None,
+        }
+    }
+
+    /// `pump` as it was before the flat sample buffer and the per-pass ring
+    /// lookup, kept to show the two write the same blocks.
+    fn ref_pump(context: Context, voice: &mut VoiceRef) {
+        let size = context.field(0, 22, 5);
+        if size == 0 {
+            return;
+        }
+        while context.field(1, 31, 1) == 1 {
+            for _ in 0..8 {
+                if voice.pcm.len() >= SAMPLES_PER_BLOCK || !ref_decode(context, voice) {
+                    break;
+                }
+            }
+            if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
+                return;
+            }
+            let write = context.field(0, 27, 5) % size;
+            let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
+            let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+                return;
+            };
+            for pair in out.as_chunks_mut::<2>().0 {
+                let sample = voice.pcm.pop_front().unwrap_or(0);
+                voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+                pair.copy_from_slice(&sample.to_le_bytes());
+            }
+            voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
+            let write = (write + 1) % size;
+            context.set_field(0, 27, 5, write);
+            if write == context.field(9, 0, 5) % size {
+                context.set_field(1, 31, 1, 0);
+            }
+        }
+    }
+
+    /// `decode` as it was before the kept frame buffer.
+    fn ref_decode(context: Context, voice: &mut VoiceRef) -> bool {
+        let valid = context.field(0, 20, 2);
+        if voice.ended {
+            if valid == 0 {
+                return false;
+            }
+            voice.ended = false;
+            if context.field(2, 26, 5) == INPUT_INVALID {
+                context.set_field(2, 26, 6, 0);
+            }
+        }
+        let channels = context.channels();
+        let mut current = context.field(4, 31, 1);
+        if valid & (1 << current) == 0 {
+            if valid & (1 << (1 - current)) == 0 {
+                if let Some(decoder) = &mut voice.decoder {
+                    let mut tail = Vec::new();
+                    decoder.flush(&mut tail);
+                    voice.pcm.extend(tail);
+                }
+                voice.ended = true;
+                voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
+                context.set_field(2, 26, 5, INPUT_INVALID);
+                context.set_field(2, 31, 1, 1);
+                return !voice.pcm.is_empty();
+            }
+            current = 1 - current;
+            context.set_field(4, 31, 1, current);
+            context.set_field(2, 0, 26, 0);
+        }
+        let (address, packets) = match current {
+            0 => (context.get(5), context.field(0, 0, 12)),
+            _ => (context.get(6), context.field(1, 0, 12)),
+        };
+        let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+            context.set_field(0, 20 + current, 1, 0);
+            return true;
+        };
+        let mut at = context.field(2, 0, 26) as usize;
+        if at < 32 {
+            at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
+        }
+        let Some(frame) = xma::read_frame(data, at) else {
+            context.set_field(0, 20 + current, 1, 0);
+            return true;
+        };
+        let decoder = voice.decoder.get_or_insert_with(|| {
+            const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+            xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
+        });
+        let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+        voice.trace.frames += 1;
+        if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+            voice.trace.bad_frames += 1;
+            if voice.trace.bad_frames <= 2 {
+                tracing::debug!(
+                    at,
+                    bits = frame.bits,
+                    head = ?&frame.data[..frame.data.len().min(8)],
+                    %e,
+                    "XMA frame did not decode"
+                );
+            }
+        }
+        let mut next = frame.next.unwrap_or(0);
+        let loops = context.field(0, 12, 8);
+        let loop_end = context.field(4, 0, 26) as usize;
+        let ends_loop = loop_end != 0
+            && (frame.start == loop_end
+                || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
+        let looping = loops > 0 && ends_loop;
+        if looping {
+            let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
+            pcm.truncate(keep);
+            next = context.field(3, 0, 26) as usize;
+            if loops != 255 {
+                context.set_field(0, 12, 8, loops - 1);
+            }
+        }
+        let skip = (voice.skip * channels).min(pcm.len());
+        voice.skip -= skip / channels;
+        voice.pcm.extend(&pcm[skip..]);
+        if looping {
+            voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
+        }
+        if next == 0 {
+            context.set_field(0, 20 + current, 1, 0);
+        }
+        context.set_field(2, 0, 26, next as u32);
+        true
+    }
+
+    /// The kept frame buffer, the flat sample buffer and the per-pass ring
+    /// lookup give the same context words, ring bytes and counts as the old
+    /// path, on a plain stream and on one that loops and skips subframes.
+    #[test]
+    fn the_lean_voice_path_gives_the_same_rings() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let stream = silent_packets(6);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(
+            ApuAlloc(&mut input, &mut input_apu, stream.len() as u32, 0x800, 1),
+            S_OK
+        );
+        // SAFETY: the allocation was just made.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+
+        for looping in [false, true] {
+            let mut words = [0u32; 16];
+            let (mut ring, mut ring_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(
+                ApuAlloc(&mut ring, &mut ring_apu, (8 * BLOCK_BYTES) as u32, 0x100, 2),
+                S_OK
+            );
+            // SAFETY: just allocated: a ring of eight blocks.
+            unsafe { ring.cast::<u8>().write_bytes(0x55, 8 * BLOCK_BYTES) };
+            let context = Context(words.as_mut_ptr());
+            // Six packets (18 frames), input 0 valid, a ring of eight,
+            // writable, 48 kHz mono, two subframes skipped at the start.
+            let mut word0 = 6 | 1 << 20 | 8 << 22;
+            let mut word1 = 1 << 31 | 3 << 27 | 2 << 17;
+            if looping {
+                word0 |= 1 << 12; // one loop
+                word1 |= 1 << 12; // and its end after one subframe
+            }
+            context.set(0, word0);
+            context.set(1, word1);
+            context.set(2, 32);
+            context.set(3, 32);
+            if looping {
+                context.set(4, 63);
+            }
+            context.set(5, input_apu);
+            context.set(7, ring_apu);
+            let skip = context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES;
+            let mut old = VoiceRef {
+                decoder: None,
+                pcm: VecDeque::new(),
+                skip,
+                ended: false,
+                trace: trace(),
+            };
+            let mut new = Voice {
+                decoder: None,
+                pcm: Pcm::new(),
+                frame: Vec::new(),
+                skip,
+                ended: false,
+                trace: trace(),
+            };
+            // SAFETY: both rings are eight blocks of the allocation.
+            let ring_bytes = || unsafe {
+                std::slice::from_raw_parts(ring.cast::<u8>(), 8 * BLOCK_BYTES).to_vec()
+            };
+            for pass in 0..20 {
+                let start_words = words;
+                let start_ring = ring_bytes();
+                ref_pump(context, &mut old);
+                let old_words = words;
+                let old_ring = ring_bytes();
+                // The new path runs on the same words and ring from the same
+                // state, so every word and byte can be compared.
+                words = start_words;
+                // SAFETY: restoring the ring's own bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        start_ring.as_ptr(),
+                        ring.cast::<u8>(),
+                        start_ring.len(),
+                    );
+                }
+                pump(context, &mut new);
+                let why = format!("pass {pass}, looping {looping}");
+                assert_eq!(old_words, words, "context words: {why}");
+                assert_eq!(old_ring, ring_bytes(), "ring bytes: {why}");
+                assert_eq!(old.pcm.len(), new.pcm.len(), "samples kept: {why}");
+                let counts = |t: &Trace| (t.produced, t.frames, t.bad_frames, t.peak);
+                assert_eq!(counts(&old.trace), counts(&new.trace), "traces: {why}");
+                assert_eq!(old.ended, new.ended, "ended: {why}");
+                assert_eq!(old.skip, new.skip, "skip: {why}");
+                // The title takes the whole ring, which lets the voice fill
+                // again; both paths must see the same words afterwards.
+                let write = context.field(0, 27, 5);
+                context.set_field(9, 0, 5, write);
+                context.set_field(1, 31, 1, 1);
+            }
+            ApuFree(ring);
+        }
+        ApuFree(input);
+    }
+
+    /// `take_block` gives a block's samples as their own little-endian bytes,
+    /// zeros past what is left, and the loudest sample.
+    #[test]
+    fn pcm_blocks_are_zero_padded() {
+        let mut pcm = Pcm::new();
+        pcm.extend(&[1, -2, 300, i16::MIN]);
+        let mut out = [0x55u8; BLOCK_BYTES];
+        assert_eq!(pcm.take_block(&mut out), i16::MAX);
+        assert_eq!(&out[..8], &[1, 0, 0xfe, 0xff, 0x2c, 0x01, 0x00, 0x80]);
+        assert!(out[8..].iter().all(|&b| b == 0));
+        assert!(pcm.is_empty());
+        let mut out = [0x55u8; BLOCK_BYTES];
+        assert_eq!(pcm.take_block(&mut out), 0);
+        assert!(out.iter().all(|&b| b == 0));
+    }
+
+    /// What the XMA voice path costs per 256-byte output block, what a pass
+    /// over the context array costs when there is nothing to fill, and how
+    /// much of a block is the frame decoder: `cargo test --release -p
+    /// victory-hle --lib xma_decode_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn xma_decode_bench() {
+        let _serial = lock(&CONTEXT_TESTS);
+        const VOICES: usize = 16;
+        const CONTEXTS: usize = 512;
+        const RING: u32 = 8;
+        const PASSES: u32 = 64;
+        const ROUNDS: usize = 10;
+        let stream = silent_packets(96);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(
+            ApuAlloc(&mut input, &mut input_apu, stream.len() as u32, 0x800, 1),
+            S_OK
+        );
+        // SAFETY: the allocation was just made.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+
+        // The context array in host memory (a voice every 64 bytes, as the
+        // hardware lays them out), one output ring a voice.
+        let mut words = vec![0u32; CONTEXTS * 16];
+        let mut rings = Vec::with_capacity(VOICES);
+        for i in 0..VOICES {
+            let (mut ring, mut ring_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(
+                ApuAlloc(
+                    &mut ring,
+                    &mut ring_apu,
+                    (RING as usize * BLOCK_BYTES) as u32,
+                    0x100,
+                    2
+                ),
+                S_OK
+            );
+            rings.push((ring, ring_apu));
+            let context = Context(words.as_mut_ptr().wrapping_add(i * 16));
+            context.set(0, 96 | 1 << 20 | RING << 22);
+            context.set(1, 1 << 31 | 3 << 27);
+            context.set(2, 32);
+            context.set(5, input_apu);
+            context.set(7, ring_apu);
+        }
+
+        let xma = Xma {
+            array: words.as_mut_ptr() as usize,
+            voices: (0..CONTEXTS).map(|_| Mutex::new(None)).collect(),
+        };
+        let voice = || Voice {
+            decoder: None,
+            pcm: Pcm::new(),
+            frame: Vec::new(),
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        for i in 0..VOICES {
+            *lock(&xma.voices[i]) = Some(voice());
+        }
+        // The title consumes a full ring at once; the next pass fills it.
+        let refill = |words: &mut Vec<u32>| {
+            for i in 0..VOICES {
+                Context(words.as_mut_ptr().wrapping_add(i * 16)).set_field(1, 31, 1, 1);
+            }
+        };
+        let produced = |xma: &Xma| -> usize {
+            (0..VOICES)
+                .map(|i| {
+                    lock(&xma.voices[i])
+                        .as_ref()
+                        .map_or(0, |v| v.trace.produced)
+                })
+                .sum()
+        };
+        for _ in 0..2 {
+            xma.pump();
+            refill(&mut words);
+        }
+        let before = produced(&xma);
+        let start = Instant::now();
+        for _ in 0..PASSES {
+            xma.pump();
+            refill(&mut words);
+        }
+        let took = start.elapsed();
+        let blocks = (produced(&xma) - before) / SAMPLES_PER_BLOCK;
+        println!(
+            "xma pump: {:.2} µs a block ({blocks} blocks, {VOICES} voices, ring {RING})",
+            took.as_secs_f64() * 1e6 / blocks as f64
+        );
+
+        // The same passes through the old path, on its own voices, rings and
+        // context words, so the two figures are from one process.
+        let mut words_ref = vec![0u32; CONTEXTS * 16];
+        let mut rings_ref = Vec::with_capacity(VOICES);
+        for i in 0..VOICES {
+            let (mut ring, mut ring_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(
+                ApuAlloc(
+                    &mut ring,
+                    &mut ring_apu,
+                    (RING as usize * BLOCK_BYTES) as u32,
+                    0x100,
+                    2
+                ),
+                S_OK
+            );
+            rings_ref.push((ring, ring_apu));
+            let context = Context(words_ref.as_mut_ptr().wrapping_add(i * 16));
+            context.set(0, 96 | 1 << 20 | RING << 22);
+            context.set(1, 1 << 31 | 3 << 27);
+            context.set(2, 32);
+            context.set(5, input_apu);
+            context.set(7, ring_apu);
+        }
+        let voices_ref: Vec<Mutex<Option<VoiceRef>>> =
+            (0..CONTEXTS).map(|_| Mutex::new(None)).collect();
+        for i in 0..VOICES {
+            *lock(&voices_ref[i]) = Some(VoiceRef {
+                decoder: None,
+                pcm: VecDeque::new(),
+                skip: 0,
+                ended: false,
+                trace: trace(),
+            });
+        }
+        let ref_pass = |words: &mut Vec<u32>, voices: &[Mutex<Option<VoiceRef>>]| {
+            for index in 0..voices.len() {
+                if let Some(voice) = &mut *lock(&voices[index]) {
+                    ref_pump(Context(words.as_mut_ptr().wrapping_add(index * 16)), voice);
+                }
+            }
+        };
+        let refill_ref = |words: &mut Vec<u32>| {
+            for i in 0..VOICES {
+                Context(words.as_mut_ptr().wrapping_add(i * 16)).set_field(1, 31, 1, 1);
+            }
+        };
+        let produced_ref = |voices: &[Mutex<Option<VoiceRef>>]| -> usize {
+            (0..VOICES)
+                .map(|i| lock(&voices[i]).as_ref().map_or(0, |v| v.trace.produced))
+                .sum()
+        };
+        for _ in 0..2 {
+            ref_pass(&mut words_ref, &voices_ref);
+            refill_ref(&mut words_ref);
+        }
+        let before = produced_ref(&voices_ref);
+        let start = Instant::now();
+        for _ in 0..PASSES {
+            ref_pass(&mut words_ref, &voices_ref);
+            refill_ref(&mut words_ref);
+        }
+        let took = start.elapsed();
+        let blocks_ref = (produced_ref(&voices_ref) - before) / SAMPLES_PER_BLOCK;
+        println!(
+            "xma old path: {:.2} µs a block ({blocks_ref} blocks)",
+            took.as_secs_f64() * 1e6 / blocks_ref as f64
+        );
+        for &(ring, _) in &rings_ref {
+            ApuFree(ring);
+        }
+
+        // A pass with nothing to fill: what the decoder thread does every
+        // 2 ms between the title's reads.
+        xma.pump();
+        let start = Instant::now();
+        for _ in 0..1000 {
+            xma.pump();
+        }
+        println!(
+            "xma pass, {VOICES} full rings of {CONTEXTS}: {:.2} µs",
+            start.elapsed().as_secs_f64() * 1e6 / 1000.0
+        );
+        for i in 0..VOICES {
+            *lock(&xma.voices[i]) = None;
+        }
+        let start = Instant::now();
+        for _ in 0..1000 {
+            xma.pump();
+        }
+        println!(
+            "xma pass, no voices of {CONTEXTS}: {:.2} µs",
+            start.elapsed().as_secs_f64() * 1e6 / 1000.0
+        );
+
+        // The frame decoder alone, over the same frames.
+        let mut frames = Vec::new();
+        let mut at = 32usize;
+        while let Some(frame) = xma::read_frame(&stream, at) {
+            match frame.next {
+                Some(next) => at = next,
+                None => {
+                    frames.push(frame);
+                    break;
+                }
+            }
+            frames.push(frame);
+        }
+        let mut decoder = xma::Decoder::new(1, 48_000);
+        let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES);
+        let round = |decoder: &mut xma::Decoder, pcm: &mut Vec<i16>| {
+            for frame in &frames {
+                pcm.clear();
+                decoder.decode(&frame.data, frame.bits, pcm).unwrap();
+            }
+        };
+        round(&mut decoder, &mut pcm);
+        let start = Instant::now();
+        for _ in 0..ROUNDS {
+            round(&mut decoder, &mut pcm);
+        }
+        let decode_us = start.elapsed().as_secs_f64() * 1e6 / (ROUNDS * frames.len()) as f64;
+        let starts: Vec<usize> = frames.iter().map(|f| f.start).collect();
+        let start = Instant::now();
+        for _ in 0..ROUNDS {
+            for &at in &starts {
+                std::hint::black_box(xma::read_frame(&stream, at));
+            }
+        }
+        let gather_us = start.elapsed().as_secs_f64() * 1e6 / (ROUNDS * starts.len()) as f64;
+        println!(
+            "xma frame: decoder {decode_us:.2} µs ({:.2} µs a block), gathered {gather_us:.2} µs",
+            decode_us / 4.0
+        );
+
+        for &(ring, _) in &rings {
+            ApuFree(ring);
+        }
+        ApuFree(input);
+    }
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {
@@ -1307,7 +1935,8 @@ mod tests {
         context.set(5, input_apu);
         let mut voice = Voice {
             decoder: None,
-            pcm: VecDeque::new(),
+            pcm: Pcm::new(),
+            frame: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {

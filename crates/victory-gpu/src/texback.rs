@@ -26,8 +26,18 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::object::This;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_KINDS: std::cell::Cell<Option<&'static [(u64, u32, u32)]>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The kinds copied back: (width, height, format).
 fn kinds() -> &'static [(u64, u32, u32)] {
+    #[cfg(test)]
+    if let Some(kinds) = TEST_KINDS.get() {
+        return kinds;
+    }
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
         const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
@@ -116,17 +126,34 @@ impl Target {
         let copy = crate::resource::host_copy(resource)?;
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
+        // No GPU copy to wait for when the console's address equation for
+        // the plane is unknown: nothing could be written back.
+        if !layout.addressable() {
+            static SKIPPED_LAYOUTS: AtomicU64 = AtomicU64::new(0);
+            let skipped = SKIPPED_LAYOUTS.fetch_add(1, Ordering::Relaxed) + 1;
+            if skipped.is_power_of_two() {
+                tracing::warn!(skipped, kind = ?crate::resource::texture_kind(resource),
+                    layout = ?layout.desc, "texture readback skipped an unaddressable layout");
+            }
+            return None;
+        }
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, ticket })
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
+
+    /// Whether the ticket is still valid: the texture's memory has not been
+    /// reused or remapped since it was registered. A stale target is
+    /// re-registered so the read-back tracks the memory the texture is in
+    /// now, not where it was when it was last written.
+    pub(crate) fn fresh(&self) -> bool { self.ticket.valid.load(Ordering::Acquire) }
 }
 
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
-    buffer: ID3D12Resource,
+    buffer: crate::host::TextureReadback,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -140,6 +167,16 @@ impl Back {
     }
 }
 
+/// A volume has one subresource per mip, with depth inside its footprint.
+fn subresource_count(desc: &D3D12_RESOURCE_DESC) -> u32 {
+    let mips = u32::from(desc.MipLevels.max(1));
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        mips
+    } else {
+        mips * u32::from(desc.DepthOrArraySize.max(1))
+    }
+}
+
 /// Records a host copy from a texture already in COPY_SOURCE.
 pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
     if !target.ticket.valid.load(Ordering::Acquire) {
@@ -150,7 +187,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     // SAFETY: a live texture kept through the command list's state tracking.
     let desc = unsafe { texture.GetDesc() };
     let mips = u32::from(desc.MipLevels.max(1));
-    let subresources = mips * u32::from(desc.DepthOrArraySize.max(1));
+    let subresources = subresource_count(&desc);
     let n = subresources as usize;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
     let mut rows = vec![0u32; n];
@@ -177,11 +214,11 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = host.texture_readback_buffer(total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(&buffer) },
+            pResource: unsafe { std::mem::transmute_copy(buffer.resource()) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
@@ -197,175 +234,116 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
-/// Whether texture read-backs are written into title memory by a thread of
-/// their own (`VICTORY_TEXBACK_ASYNC`; off unless `1`).
-///
-/// Writing one takes the lock against mapping changes
-/// ([`crate::watch::title_memory_reading`]), and while the title streams the
-/// world it changes mappings all the time: on the thread that lands
-/// submissions the wait for that lock stood 100-400 ms in some frames
-/// (run 5 of the 16 GB machine, RTX 3060: "textures shaders wrote" in the
-/// read-backs line, two to ten 350 KB water maps a frame), and with it the
-/// landing of everything else. Here the landing thread only copies the
-/// texels out of the read-back buffer; the waiting, tiling and writing go to
-/// [`writer`]. Of several copies of one texture waiting there only the newest
-/// is written: the title reads the frame before at most, which it may on the
-/// console too.
-///
-/// Off by default here: on an RTX 4060 with the title's own upscaler at half
-/// scale (3 read-backs of 350 KB a frame in the prologue's cell), it turned
-/// rooms purple and blotchy and put black boxes on hair; the same scenes with
-/// read-backs written where they land (as before the port) were clean.
-fn asynchronous() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXBACK_ASYNC").is_some_and(|v| v == "1"))
-}
-
-/// A read-back's texels taken out of its buffer, to be tiled into title memory.
-struct Landing {
-    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
-    rows: Vec<u32>,
-    mips: u32,
-    layout: victory_formats::texture::Layout,
-    ticket: Arc<Ticket>,
-    /// The read-back buffer's bytes, from 0 to the end of its last subresource.
-    data: Vec<u8>,
-}
-
-/// Once the list has run, tile its texels back into the same title allocation
-/// (on [`writer`]'s thread when [`asynchronous`]).
+/// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
-    if !back.ticket.valid.load(Ordering::Acquire) {
-        stale();
-        return;
-    }
-    let len = back
-        .footprints
-        .iter()
-        .zip(&back.rows)
-        .map(|(f, &rows)| f.Offset as usize + f.Footprint.RowPitch as usize * rows as usize * f.Footprint.Depth as usize)
-        .max()
-        .unwrap_or(0);
-    let mut mapped = std::ptr::null_mut();
-    // SAFETY: our read-back buffer, written by the list that has run; `len`
-    // ends with its last subresource, which it holds.
-    let data = unsafe {
-        if back.buffer.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
-            return;
-        }
-        let data = std::slice::from_raw_parts(mapped.cast::<u8>().cast_const(), len).to_vec();
-        back.buffer.Unmap(0, None);
-        data
-    };
-    let landing = Landing {
-        footprints: back.footprints.clone(),
-        rows: back.rows.clone(),
-        mips: back.mips,
-        layout: back.layout.clone(),
-        ticket: back.ticket.clone(),
-        data,
-    };
-    match asynchronous().then(writer).flatten() {
-        Some(writer) => writer.send(landing),
-        None => write(&landing),
-    }
-}
-
-fn stale() {
-    static STALE: AtomicU64 = AtomicU64::new(0);
-    let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
-    if skipped.is_power_of_two() {
-        tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
-    }
-}
-
-/// Tiles a read-back's texels into its title allocation.
-fn write(landing: &Landing) {
-    use crate::land::{count, spent, stat};
     static COPIED: AtomicU64 = AtomicU64::new(0);
-    let asked = std::time::Instant::now();
+    static STALE: AtomicU64 = AtomicU64::new(0);
     let _mapping = crate::watch::title_memory_reading();
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    let working = spent(stat::TB_WAIT, asked);
-    if !landing.ticket.valid.load(Ordering::Acquire) {
-        stale();
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+        if skipped.is_power_of_two() {
+            tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
+        }
         return;
     }
-    let (at, end) = (landing.ticket.at, landing.ticket.end);
+    let (at, end) = back.range();
     let size = end - at;
     let mut tiled = vec![0u8; size];
     // Keep title bytes the subresources do not cover.
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
     }
-    for (i, (footprint, &rows)) in landing.footprints.iter().zip(&landing.rows).enumerate() {
-        let (mip, slice) = (i as u32 % landing.mips, i as u32 / landing.mips);
+    let buffer = back.buffer.resource();
+    let mut data = std::ptr::null_mut();
+    // SAFETY: our read-back buffer, written by the list that has run.
+    if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_err() {
+        return;
+    }
+    if data.is_null() {
+        // SAFETY: Map succeeded, even though it supplied no pointer.
+        unsafe { buffer.Unmap(0, None) };
+        return;
+    }
+    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
+        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
         let f = footprint.Footprint;
         let pitch = f.RowPitch as usize;
-        let from = footprint.Offset as usize;
-        let linear = &landing.data[from..from + pitch * rows as usize * f.Depth as usize];
-        if let Err(e) = landing.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+        let len = pitch * rows as usize * f.Depth as usize;
+        // SAFETY: the subresource's part of the mapped buffer.
+        let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
+        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+            static FAILURES: AtomicU64 = AtomicU64::new(0);
+            let failures = FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+            if failures.is_power_of_two() {
+                tracing::warn!(?e, failures, mip, slice, format = f.Format.0,
+                    layout = ?back.layout.desc, "a texture copied back could not be tiled");
+            }
+            // SAFETY: mapped above.
+            unsafe { buffer.Unmap(0, None) };
             return;
         }
     }
+    // SAFETY: mapped above.
+    unsafe { buffer.Unmap(0, None) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
-    spent(stat::TB_WORK, working);
-    count(stat::TB_WRITTEN, 1);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
+        let stats = back.buffer.stats();
+        tracing::info!(
+            copied,
+            bytes = size,
+            created = stats.created,
+            reused = stats.reused,
+            allocation_failures = stats.allocation_failures,
+            allocation_us = stats.allocation_us,
+            peak_allocation_us = stats.peak_allocation_us,
+            active_buffers = stats.active_buffers,
+            active_bytes = stats.active_bytes,
+            peak_active_bytes = stats.peak_active_bytes,
+            idle_bytes = stats.idle_bytes,
+            peak_idle_bytes = stats.peak_idle_bytes,
+            "texture readback landed"
+        );
     }
 }
 
-/// The thread that writes read-backs into title memory, and what waits for it.
-struct Writer {
-    /// By title address: the newest landing for that allocation.
-    waiting: Mutex<std::collections::HashMap<usize, Landing>>,
-    more: std::sync::Condvar,
-}
-
-impl Writer {
-    fn send(&self, landing: Landing) {
-        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
-        if waiting.insert(landing.ticket.at, landing).is_some() {
-            crate::land::count(crate::land::stat::TB_REPLACED, 1);
-        }
-        drop(waiting);
-        self.more.notify_one();
+/// Register the initialized upload row copied by the host's test list as a
+/// linear 1×1 readback, so it goes through the real landing/reset path.
+#[cfg(test)]
+pub(crate) fn buffer_back_for_test(buffer: crate::host::TextureReadback, dst: &mut [u8; 256]) -> Back {
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 1,
+        height: 1,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    }).unwrap();
+    assert_eq!(layout.size, dst.len() as u64);
+    let at = dst.as_mut_ptr() as usize;
+    Back {
+        buffer,
+        footprints: vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                Width: 1,
+                Height: 1,
+                Depth: 1,
+                RowPitch: 256,
+            },
+        }],
+        rows: vec![1],
+        mips: 1,
+        layout,
+        ticket: track(at, at, at + dst.len()),
     }
 }
-
-/// The writer, if its thread could be started (if not, landings are written
-/// where they are made, as before).
-fn writer() -> Option<&'static Writer> {
-    static WRITER: OnceLock<Option<&'static Writer>> = OnceLock::new();
-    *WRITER.get_or_init(|| {
-        let writer: &'static Writer =
-            Box::leak(Box::new(Writer { waiting: Mutex::new(std::collections::HashMap::new()), more: std::sync::Condvar::new() }));
-        let started = std::thread::Builder::new().name("texture read-backs".into()).spawn(move || loop {
-            let batch: Vec<Landing> = {
-                let mut waiting = writer.waiting.lock().unwrap_or_else(|e| e.into_inner());
-                while waiting.is_empty() {
-                    waiting = writer.more.wait(waiting).unwrap_or_else(|e| e.into_inner());
-                }
-                waiting.drain().map(|(_, landing)| landing).collect()
-            };
-            for landing in &batch {
-                write(landing);
-            }
-        });
-        match started {
-            Ok(_) => Some(writer),
-            Err(e) => {
-                tracing::warn!(error = %e, "no thread for texture read-backs: they are written where they land");
-                None
-            }
-        }
-    })
-}
-
 
 #[cfg(test)]
 mod tests {
@@ -387,5 +365,24 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+}
+
+
+#[cfg(test)]
+mod subresource_count_tests {
+    use super::*;
+
+    #[test]
+    fn readback_volume_depth_is_part_of_each_mip() {
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            DepthOrArraySize: 16,
+            MipLevels: 4,
+            ..Default::default()
+        };
+        assert_eq!(subresource_count(&desc), 4);
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        assert_eq!(subresource_count(&desc), 64);
     }
 }

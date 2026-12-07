@@ -184,10 +184,13 @@ fn paired_retry_selects_only_the_refused_width() {
         let psv = c.part(crate::FourCC::PSV0).unwrap().data;
         [20, 24, 40].map(|at| u32::from_le_bytes(psv[at..at + 4].try_into().unwrap()))
     };
-    // (cool_fox refuses a wave64 program on a host of 32-lane waves rather than asking
-    // the host for 64-lane waves: without the paired form it does not translate.)
-    assert!(try_emit(32, false).is_err());
-    assert_eq!(bounds(&emit(32, true)), [32, 32, 32]);
+    // (Classy: the paired form is the last resort, after the forms of its own. A program one
+    // of those translates is left as it was; one none translates takes the paired form, on
+    // host waves of 32 lanes.)
+    match try_emit(32, false) {
+        Ok(own) => assert_eq!(emit(32, true), own, "a program Classy translates is left as it was"),
+        Err(_) => assert_eq!(bounds(&emit(32, true)), [32, 32, 32]),
+    }
     let native = emit(64, false);
     assert_eq!(bounds(&native), [64, 64, 64]);
     assert_eq!(emit(64, true), native);

@@ -1,5 +1,3 @@
-//! (From clankenjoyer/scarlet-fps `crates/victory-gpu/src/port.rs`, GPL-3.0-or-later, opt-in.)
-//!
 //! Renderer port #1: the title's 32-bit graphics heap as the card's own
 //! memory (`VICTORY_PORT_CONSTANTS`, off by default).
 //!
@@ -173,14 +171,7 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
 /// a view of ours of the same pages.
 fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
-        return Err((
-            3,
-            format!(
-                "not one stretch of a section: {:?}; {}",
-                cover(at as usize, (end - at) as usize),
-                crate::inplace::views_described(at as usize, (end - at) as usize, 24)
-            ),
-        ));
+        return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
     // The whole stretch, kept to what may be ported: the next buffer in it
     // finds the region made.
@@ -335,7 +326,7 @@ mod tests {
         let low = |at: u64, len: u64| at.checked_add(len).is_some_and(|end| end <= LOW && len > 0);
         assert!(low(0x34e1_0000, 0xae0_0000));
         assert!(!low(0xffff_0000, 0x2_0000));
-        assert!(!low(0xe1c80_0000, 0x1000));
+        assert!(!low(0x000e_1c80_0000, 0x1000));
         assert!(!low(u64::MAX, 2));
     }
 

@@ -106,8 +106,364 @@ const BACK: u64 = 256 << 10;
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+/// The budget of pages given a place from the faults in a run:
+/// [`FAULTS_ALL`], or what `VICTORY_MEMORY_FAULT_PAGES` says (to learn
+/// whether the pages shaders go on finding empty once it is spent are data
+/// they need: Kemerd's rt-8 had some 250 a frame of them).
+fn faults_all() -> usize {
+    static ALL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| {
+        std::env::var("VICTORY_MEMORY_FAULT_PAGES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(FAULTS_ALL)
+    })
+}
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
+/// Frames after an arena could not be had before another is asked for.
+const ARENA_AGAIN: u64 = 30;
+
+/// Whether what [`Memory::land`] stores at a submission reaches that
+/// submission's sends (`VICTORY_MEMORY_LAND_SENT=1`, off by default).
+///
+/// Where the bytes are: title memory -> the arena (our memory, the copy's
+/// "title memory") -> the copy's CPU side -> the submission's send memory
+/// -> the card. With `VICTORY_JOIN_PARTS` above 1 the submission refreshes
+/// every copy in front of its steps (`refresh_front` in `crate::host`),
+/// and a later refresh of the same span in that submission is dropped.
+/// `land` runs as a step, after that refresh: what it stores into an arena
+/// is in the arena, not in the CPU side the sends are taken from, so the
+/// submission sends the old bytes and the right ones follow with the next
+/// refresh, after the builder's dispatch read the old ones. With the switch
+/// the pages `land` stored are noted here ([`landed`]) and the submission
+/// refreshes them once more after its steps and before its sends. No hop is
+/// added: the refresh the next submission would have done moves into this
+/// one. Only with the title's ray tracing; a matter of order, not of frame
+/// time.
+fn land_sent() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_LAND_SENT").is_some_and(|v| v == "1"))
+}
+
+/// With [`land_sent`]: the copies and whole pages of them stored at
+/// submissions, for the submission to refresh after its steps. Apart from
+/// the mutex: the submitting thread drains it without taking that.
+static LANDED: Mutex<Vec<(Arc<Shadow>, usize, usize)>> = Mutex::new(Vec::new());
+static LANDED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Since the last report: bytes stored at submissions by `land`, `place`
+/// and `gone`, and bytes of stale pages the submissions then read into the
+/// CPU side for them (pages read, not bytes that differed).
+static LANDED_BYTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `[from, to)` rounded out to whole pages and cut to the copy's span
+/// `[first, first + len)`: a page refreshed whole is noted as taken, one
+/// refreshed in part is read again by the next refresh.
+fn whole_pages(from: usize, to: usize, first: usize, len: usize) -> Option<(usize, usize)> {
+    let page = PAGE as usize;
+    let (a, b) = ((from / page * page).max(first), to.div_ceil(page).saturating_mul(page).min(first + len));
+    (from < to && a < b).then_some((a, b))
+}
+
+/// Runs by copy (`key`), those of one copy that overlap or touch as one.
+fn joined<T: Clone>(mut runs: Vec<(usize, T, usize, usize)>) -> Vec<(T, usize, usize)> {
+    runs.sort_by_key(|r| (r.0, r.2));
+    let mut out: Vec<(usize, T, usize, usize)> = Vec::with_capacity(runs.len());
+    for run in runs {
+        match out.last_mut() {
+            Some(last) if last.0 == run.0 && run.2 <= last.3 => last.3 = last.3.max(run.3),
+            _ => out.push(run),
+        }
+    }
+    out.into_iter().map(|(_, t, a, b)| (t, a, b)).collect()
+}
+
+/// Notes `[from, to)` of `copy` as stored at a submission ([`land_sent`]).
+fn note_landed(copy: &Arc<Shadow>, from: usize, to: usize) {
+    let (first, len) = copy.span();
+    let Some((a, b)) = whole_pages(from, to, first as usize, len as usize) else { return };
+    LANDED.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), a, b));
+    LANDED_ANY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// On the submitting thread, after a submission's steps: the pages of
+/// copies stored at it ([`land_sent`]), whole pages, joined by copy. Empty
+/// without the switch; takes no lock while nothing was noted.
+pub(crate) fn landed() -> Vec<(Arc<Shadow>, usize, usize)> {
+    if !land_sent() || !LANDED_ANY.swap(false, std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let noted = std::mem::take(&mut *LANDED.lock().unwrap_or_else(|e| e.into_inner()));
+    joined(noted.into_iter().map(|(copy, a, b)| (Arc::as_ptr(&copy) as usize, copy, a, b)).collect())
+}
+
+/// The bytes a submission read into a CPU side for [`landed`]'s pages.
+pub(crate) fn landed_read(bytes: usize) {
+    LANDED_BYTES[1].fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// No arena is asked for before this frame ([`Memory::another`]).
+static NO_ARENA_BEFORE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What a builder or reading dispatch whose every key its list has used
+/// already does ([`ready`]): `VICTORY_MEMORY_QUIET=1` returns it before the
+/// mutex is taken; `=check` judges every call so before taking the mutex,
+/// takes it all the same, and counts the calls judged quiet that did
+/// something under it (that count must stay 0 over a streaming run before
+/// `=1` is used); unset, every call takes the mutex as before.
+///
+/// Such a call only finds the heap's run under the lock. The saving is
+/// thread time spent waiting, not time under the lock, and only with the
+/// title's ray tracing (Kemerd's run 224808: the threads waited 55.5 ms a
+/// frame at dispatches in its first window and 2-8 ms after).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quiet {
+    Off,
+    Check,
+    On,
+}
+
+fn quiet() -> Quiet {
+    static ON: std::sync::OnceLock<Quiet> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_MEMORY_QUIET").as_deref() {
+        Ok("1") => Quiet::On,
+        Ok("check") => Quiet::Check,
+        _ => Quiet::Off,
+    })
+}
+
+/// Per host view heap (by address): the first slot of its run, and how many
+/// copies have their view there. Written under the mutex after the views
+/// are in the heap, read there and by a quiet call ([`quiet`]).
+static HEAPS: std::sync::LazyLock<std::sync::RwLock<HashMap<usize, (u32, u32)>>> =
+    std::sync::LazyLock::new(Default::default);
+/// The frame the first look was done in ([`Memory::frame`]), for a quiet
+/// call; set where that is.
+static FRAME_LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// How many copies are numbered, set at the push ([`Memory::number`]).
+static COPIES_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// A builder dispatch would make an arena under the mutex (or ask the
+/// arenas thread for one): no builder call is quiet. Set wherever the
+/// mutex is let go by a call that may have used free pages.
+static TOP_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// What a quiet call returns besides the run: fixed once memory by address
+/// is made.
+static READY_AT: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+/// Since the last report: quiet calls returned, reading and building; with
+/// `=check` the calls judged quiet, of them those that did something, and
+/// their microseconds waiting for the mutex.
+static QUIET_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The keys [`ready`] gives its list's `first_use`; the quiet test asks
+/// the same ones (the two change together).
+const READ: usize = usize::MAX - 0x6d;
+/// A page named by a constant (kind 1) or a root view (kind 2).
+fn page_key(kind: usize, at: u64) -> usize {
+    usize::MAX - (kind << 26) - (at / PAGE) as usize
+}
+/// A root view the builder was given.
+fn view_key(at: u64) -> usize {
+    usize::MAX - (3 << 33) - (at >> 8) as usize
+}
+/// A root view the builder writes.
+fn written_key(at: u64) -> usize {
+    usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize
+}
+/// Every copy brought up, for `n` of them.
+fn copies_key(n: usize) -> usize {
+    usize::MAX - (6 << 33) - n
+}
+
+/// The title addresses `constants` name, in order: in two constants (low
+/// dword, then bits 32 to 39), or in one in 256-byte units (the builder's
+/// alone).
+fn constant_addresses(constants: &[u32], builds: bool, mut each: impl FnMut(u64)) {
+    for (i, &c) in constants.iter().enumerate() {
+        if let Some(&high) = constants.get(i + 1)
+            && (1..=0x1F).contains(&high)
+            && c >= 0x1_0000
+        {
+            each(u64::from(c) | u64::from(high) << 32);
+        }
+        if builds && (0x0100_0000..0x2000_0000).contains(&c) {
+            each(u64::from(c) << 8);
+        }
+    }
+}
+
+/// What a call with these arguments returns if its list has used every key
+/// the long way of [`ready`] would give it, and there is nothing to do
+/// besides: the frame's first look done, no arena to make, the heap's run
+/// viewing every copy. None otherwise.
+fn quiet_call(
+    used: impl Fn(usize) -> bool,
+    heap: usize,
+    addresses: &[u64],
+    written: &[u64],
+    constants: &[u32],
+    builds: bool,
+) -> Option<Ready> {
+    use std::sync::atomic::Ordering::Acquire;
+    if FRAME_LOOKED.load(Acquire) != crate::frame::current() || (builds && TOP_UP.load(Acquire)) {
+        return None;
+    }
+    let copies = COPIES_NOW.load(Acquire);
+    let (base, made) = *HEAPS.read().unwrap_or_else(|e| e.into_inner()).get(&heap)?;
+    if made as usize != copies || !keys_used(used, addresses, written, constants, builds, copies) {
+        return None;
+    }
+    let &(directory, faults) = READY_AT.get()?;
+    Some(Ready { directory, faults, base })
+}
+
+/// Whether `used` holds every key [`ready`]'s long way would give a call
+/// with these arguments, `copies` copies numbered ([`quiet_call`]): the
+/// view key of every root view above 4 GiB when it builds, the written key
+/// only when it builds and writes it, the page key of kind 2 for each, both
+/// constant forms, the copies key and READ.
+fn keys_used(used: impl Fn(usize) -> bool, addresses: &[u64], written: &[u64], constants: &[u32], builds: bool, copies: usize) -> bool {
+    if !used(READ) || !used(copies_key(copies)) {
+        return false;
+    }
+    let mut all = true;
+    constant_addresses(constants, builds, |at| all = all && used(page_key(1, at)));
+    all && addresses.iter().filter(|&&a| a >= 1 << 32).all(|&at| {
+        (!builds || used(view_key(at)))
+            && (!builds || !written.contains(&at) || used(written_key(at)))
+            && used(page_key(2, at))
+    })
+}
+
+/// Whether a builder dispatch would make an arena (or ask for one ahead)
+/// with memory as it is: [`TOP_UP`] from here.
+fn note_top_up(m: &Memory) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if quiet() == Quiet::Off {
+        return;
+    }
+    let frame = crate::frame::current();
+    let make = m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && frame >= NO_ARENA_BEFORE.load(Relaxed);
+    let ahead = arenas_ahead()
+        && m.ahead.is_none()
+        && want_ahead(m.free.len(), m.pages.len(), m.copies.len())
+        && frame >= AHEAD_PAUSED.load(Relaxed)
+        && !AHEAD_BUSY.load(Relaxed);
+    TOP_UP.store(make || ahead, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether the builder's root view on a page held already is taken as the
+/// title's without asking the kernel again (`VICTORY_MEMORY_ASK_RUNS=1`, off
+/// by default), and the root views' time is split on the stats line.
+///
+/// Asking is two kernel questions under the mutex (committed, and the write
+/// watch for one page), each list's first naming of the view, though the
+/// page has been held for minutes. Landing asks committed again at the
+/// submission, and the next look at the page asks the write watch with a
+/// later number, so nothing is missed. Expected (Kemerd): about 7-10 us per
+/// held root view, 1-2 ms a frame of the list threads' time.
+fn ask_runs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_ASK_RUNS").is_some_and(|v| v == "1"))
+}
+
+/// Whether the next arena is made ahead, by a thread of its own
+/// (`VICTORY_MEMORY_ARENAS_AHEAD=1`, off by default; with it unset no
+/// thread is started and [`Memory::another`] makes every arena as before).
+///
+/// An arena is a search of the address space for 64 MiB and two 64 MiB
+/// D3D12 buffers made resident and mapped, made on a recording thread under
+/// the one mutex (Kemerd's rt-b: 13 arenas at about 19.4 ms each, single
+/// arenas of up to 0.6 s). The thread only makes the memory and the copy,
+/// with no lock held, and parks the pair in [`Memory::ahead`]; `another`
+/// alone numbers an arena and hands out its pages, so lists learn of it
+/// when they did before. It is asked for only from a builder's dispatch,
+/// while fewer than twice [`SPARE`] pages are free. It removes a hitch.
+fn arenas_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_ARENAS_AHEAD").is_some_and(|v| v == "1"))
+}
+
+/// The arenas thread's call: set and told when an arena is wanted.
+static AHEAD: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+/// An arena is asked of the thread or being made (or the thread could not
+/// be started: then it stays set and nothing is asked again).
+static AHEAD_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// After a failure the thread is not asked before this frame.
+static AHEAD_PAUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Since the last report: arenas the thread made, its microseconds, and the
+/// times it could not make one.
+static AHEAD_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether another arena is wanted ahead with `free` pages free, `held`
+/// held and `copies` numbered: fewer than twice [`SPARE`] free, and room
+/// for all of its pages and for its number.
+fn want_ahead(free: usize, held: usize, copies: usize) -> bool {
+    free < 2 * SPARE && held + free + (ARENA / PAGE) as usize <= MOST && copies < COPIES as usize
+}
+
+/// Asks the arenas thread for an arena, starting it the first time. Called
+/// with the mutex held: it only sets a flag and wakes the thread.
+fn wake_ahead() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::frame::current() < AHEAD_PAUSED.load(Relaxed) || AHEAD_BUSY.swap(true, Relaxed) {
+        return;
+    }
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let started = *STARTED.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("victory-arenas".into()).spawn(make_ahead).is_ok();
+        if !spawned {
+            tracing::warn!("title memory by address: the arenas thread could not be started; arenas are made as before");
+        }
+        spawned
+    });
+    if !started {
+        return;
+    }
+    *AHEAD.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    AHEAD.1.notify_one();
+}
+
+/// The arenas thread: makes an arena's memory and copy with no lock held,
+/// then takes the mutex alone to park them for [`Memory::another`].
+fn make_ahead() {
+    use std::sync::atomic::Ordering::Relaxed;
+    loop {
+        {
+            let mut asked = AHEAD.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*asked {
+                asked = AHEAD.1.wait(asked).unwrap_or_else(|e| e.into_inner());
+            }
+            *asked = false;
+        }
+        let started = std::time::Instant::now();
+        // (Fresh: nothing wrote it, and it starts as zeros on both sides.)
+        let made = crate::upload::reserve_out_of_reach(ARENA as usize).and_then(|at| {
+            let copy = crate::shadow::by_address(at as u64, ARENA, true);
+            if copy.is_none() {
+                crate::upload::release(at);
+            }
+            copy.map(|copy| (at, copy))
+        });
+        match made {
+            None => {
+                AHEAD_STATS[2].fetch_add(1, Relaxed);
+                AHEAD_PAUSED.store(crate::frame::current() + ARENA_AGAIN, Relaxed);
+            }
+            Some((at, copy)) => {
+                AHEAD_STATS[0].fetch_add(1, Relaxed);
+                AHEAD_STATS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+                let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.as_mut() {
+                    Some(m) if m.ahead.is_none() => m.ahead = Some((at, copy)),
+                    // (Not wanted after all: its copy goes before its memory.)
+                    _ => {
+                        drop(guard);
+                        drop(copy);
+                        crate::upload::release(at);
+                    }
+                }
+            }
+        }
+        AHEAD_BUSY.store(false, Relaxed);
+    }
+}
 
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
@@ -171,13 +527,13 @@ struct Memory {
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
     faulted: usize,
-    /// Per host view heap (by address): the first slot of its run, and how
-    /// many copies have their view there.
-    heaps: HashMap<usize, (u32, u32)>,
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// With [`arenas_ahead`]: an arena the thread made, its memory and its
+    /// copy, not numbered yet; [`Memory::another`] takes it.
+    ahead: Option<(usize, Arc<Shadow>)>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -203,6 +559,19 @@ struct Stats {
     /// view, a structure named in upload memory.
     came: [u64; 4],
     micros: u64,
+    /// With [`arenas_ahead`]: arenas taken from the thread's slot, and
+    /// arenas made on a recording thread under the mutex.
+    arenas_made: [u64; 2],
+    /// With [`ask_runs`]: microseconds in `possible` and its calls, of them
+    /// the microseconds in the root views' section; microseconds there in
+    /// `named_in_upload` and in bringing up; root views whose page was held
+    /// and not asked about; the root views' section in all.
+    asks: [u64; 7],
+    /// Of the pages shaders found empty: those given a place from the
+    /// budgets; then those left without one because the budget for the run
+    /// was spent, because the frame's was, and because the memory is not
+    /// the title's.
+    fault_kinds: [u64; 4],
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -225,7 +594,8 @@ impl Memory {
         let bytes = u64::from(MEMORY_PAGES) * 8;
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        // (Fresh: nothing wrote it, and it starts as zeros on both sides.)
+        let directory = crate::shadow::by_address(entries as u64, bytes, true)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
@@ -250,9 +620,9 @@ impl Memory {
             free: Vec::new(),
             open: Default::default(),
             faulted: 0,
-            heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            ahead: None,
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -281,6 +651,17 @@ impl Memory {
     /// this frame, and the title's GPU memory. (A shader's pointer, or a
     /// constant taken for an address, may be anything.)
     fn possible(&mut self, page: u64) -> bool {
+        if !ask_runs() {
+            return self.possible_now(page);
+        }
+        let started = std::time::Instant::now();
+        let ours = self.possible_now(page);
+        self.stats.asks[0] += started.elapsed().as_micros() as u64;
+        self.stats.asks[1] += 1;
+        ours
+    }
+
+    fn possible_now(&mut self, page: u64) -> bool {
         // Not the last entry: addresses past the directory read it, and it
         // stays empty.
         if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
@@ -313,6 +694,8 @@ impl Memory {
             return None;
         }
         self.copies.push(shadow);
+        // (At the push: a quiet call never sees more copies than there are.)
+        COPIES_NOW.store(self.copies.len(), std::sync::atomic::Ordering::Release);
         let n = self.copies.len() - 1;
         self.numbers.insert(key, n);
         Some(n)
@@ -360,7 +743,8 @@ impl Memory {
         // Small title buffers in it: what the builder stores in them comes
         // back, so title memory itself.
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
-            if let Some(shadow) = crate::shadow::by_address(start, PAGE)
+            // (Title memory: its bytes are the title's, never fresh.)
+            if let Some(shadow) = crate::shadow::by_address(start, PAGE, false)
                 && let Some(n) = self.number(shadow)
             {
                 self.windows += 1;
@@ -389,11 +773,62 @@ impl Memory {
     }
 
     /// Another arena's pages.
+    ///
+    /// After one that could not be made, no other is tried for
+    /// [`ARENA_AGAIN`] frames. `ready` asks for one at every dispatch of the
+    /// builder while the spares are low (thousands a frame); once the
+    /// reservation failed every ask searched the address range again under
+    /// this lock, and frames took 30 s until the title's watchdog ended the
+    /// run (RTX 4090, 11-27: 19 arenas for minutes, the recording threads
+    /// 70 % in the kernel under `upload::reserve`; Kemerd's rt-2 and rt-4: 5
+    /// to 18 s of every frame). Arenas are found by no shader by address, so
+    /// they fall back to anywhere below 2^40 when the title's range is full.
+    /// A reservation whose copy could not be made is given back.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static WHY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let frame = crate::frame::current();
+        if frame < NO_ARENA_BEFORE.load(Relaxed) {
             return false;
+        }
+        let arenas = self.arenas.len();
+        let failed = |why: usize| {
+            NO_ARENA_BEFORE.store(frame.saturating_add(ARENA_AGAIN), Relaxed);
+            let n = WHY[why].fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    arenas,
+                    times = n,
+                    error = crate::upload::last_error(),
+                    "title memory by address: no other arena ({}); none tried again for {ARENA_AGAIN} frames, pages without a place read zeros",
+                    ["the address range has no room for one", "its copy could not be made"][why]
+                );
+            }
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        // One the thread made ahead ([`arenas_ahead`]) is numbered here, as
+        // one made now would be: every list learns of it at the same moment.
+        let (at, copy) = match self.ahead.take() {
+            Some((at, copy)) => {
+                self.stats.arenas_made[0] += 1;
+                (at, Some(copy))
+            }
+            None => {
+                // (Where shaders do not look for it: they get its copy's number.)
+                let Some(at) = crate::upload::reserve_out_of_reach(ARENA as usize) else {
+                    failed(0);
+                    return false;
+                };
+                if arenas_ahead() {
+                    self.stats.arenas_made[1] += 1;
+                }
+                // (Fresh: nothing wrote it, and it starts as zeros on both sides.)
+                (at, crate::shadow::by_address(at as u64, ARENA, true))
+            }
+        };
+        let Some(n) = copy.and_then(|s| self.number(s)) else {
+            failed(1);
+            // (Its memory is of no use without its copy.)
+            crate::upload::release(at);
             return false;
         };
         self.arenas.push((n, at));
@@ -421,6 +856,14 @@ impl Memory {
                 self.pages.remove(&page);
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { self.entry(page).write_volatile(0) };
+                // At a submission the place may be given again by `place`
+                // in the same `land`: the card's directory learns of the
+                // zero with this submission ([`land_sent`]).
+                if land_sent() {
+                    let entry = self.entry(page) as usize;
+                    crate::watch::wrote(entry, 8);
+                    note_landed(&self.directory.1, entry, entry + 8);
+                }
             }
         }
         self.stats.gone += 1;
@@ -626,6 +1069,13 @@ impl Memory {
         };
         self.hold(page, at, copy);
         crate::watch::wrote(self.entry(page) as usize, 8);
+        // The entry goes up with this submission, with the page's bytes
+        // ([`land_sent`]).
+        if land_sent() {
+            let entry = self.entry(page) as usize;
+            note_landed(&self.directory.1, entry, entry + 8);
+            LANDED_BYTES[0].fetch_add(8, std::sync::atomic::Ordering::Relaxed);
+        }
         self.take(page, 0, PAGE as usize, true);
         true
     }
@@ -647,10 +1097,22 @@ impl Memory {
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
                 crate::watch::wrote(held.at + at, n);
+                if land_sent() {
+                    note_landed(shadow, held.at + at, held.at + at + n);
+                    LANDED_BYTES[0].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             at += n;
         }
         if whole {
+            // Told and noted whether the bytes differed or not: a list
+            // thread's `bring` may have stored them after the refresh in
+            // front of the steps, and then nothing above tells of them while
+            // the CPU side still holds the old ones ([`land_sent`]).
+            if land_sent() && from < to {
+                crate::watch::wrote(held.at + from, to - from);
+                note_landed(shadow, held.at + from, held.at + to);
+            }
             shadow.resend(base + from, base + to);
         }
     }
@@ -676,10 +1138,20 @@ impl Memory {
         pages.sort_unstable();
         let mut made = 0;
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            if self.copy_of(page).is_some() {
+                continue;
+            }
+            if self.faulted >= faults_all() {
+                self.stats.fault_kinds[1] += 1;
+            } else if made >= FAULTS {
+                self.stats.fault_kinds[2] += 1;
+            } else if self.map(page) {
                 made += 1;
                 self.faulted += 1;
+                self.stats.fault_kinds[0] += 1;
                 self.bring(page, page + 1);
+            } else {
+                self.stats.fault_kinds[3] += 1;
             }
         }
         self.stats.faults += pages.len() as u64;
@@ -765,7 +1237,9 @@ impl Memory {
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; of the pages that had no copy, \
+             per frame: {:.1} given a place from the budgets, {:.1} left without one with the run's budget spent (VICTORY_MEMORY_FAULT_PAGES), \
+             {:.1} with the frame's spent, {:.1} that are not the title's memory",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -787,8 +1261,63 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.faulted
+            self.faulted,
+            s.fault_kinds[0] as f64 / frames,
+            s.fault_kinds[1] as f64 / frames,
+            s.fault_kinds[2] as f64 / frames,
+            s.fault_kinds[3] as f64 / frames,
         );
+        if ask_runs() {
+            let ms = |micros: u64| micros as f64 / 1000.0 / frames;
+            let [all, calls, views, upload, up, held, section] = s.asks;
+            tracing::info!(
+                "title memory by address, root views split per frame (VICTORY_MEMORY_ASK_RUNS=1): {:.2} ms asking whether pages are \
+                 the title's ({:.1} askings), {:.2} ms of it in the root views; there {:.2} ms naming memory in upload buffers, \
+                 {:.2} ms bringing up, {:.2} ms the rest; {:.1} held pages of the builder's views not asked about",
+                ms(all),
+                calls as f64 / frames,
+                ms(views),
+                ms(upload),
+                ms(up),
+                ms(section.saturating_sub(views + upload + up)),
+                held as f64 / frames
+            );
+        }
+        if quiet() != Quiet::Off {
+            use std::sync::atomic::Ordering::Relaxed;
+            let [reads, builds, judged, did, waited] = [0, 1, 2, 3, 4].map(|i| QUIET_STATS[i].swap(0, Relaxed));
+            tracing::info!(
+                "title memory by address, quiet calls (VICTORY_MEMORY_QUIET): per frame {:.1} reading and {:.1} building returned \
+                 without the mutex (not in the counts above); checked: {:.1} a frame judged quiet, {:.1} ms a frame of waiting \
+                 for the mutex theirs, and {} judged quiet that did something since the last line",
+                reads as f64 / frames,
+                builds as f64 / frames,
+                judged as f64 / frames,
+                waited as f64 / 1000.0 / frames,
+                did
+            );
+        }
+        if land_sent() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let [stored, read] = [0, 1].map(|i| LANDED_BYTES[i].swap(0, Relaxed) as f64 / 1e6 / frames);
+            tracing::info!(
+                "title memory by address, per frame (VICTORY_MEMORY_LAND_SENT=1): {stored:.2} MB stored at submissions by \
+                 landing, {read:.2} MB of stale pages read into the CPU side behind it for the same submission's sends"
+            );
+        }
+        if arenas_ahead() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let [made, micros, failed] = [0, 1, 2].map(|i| AHEAD_STATS[i].swap(0, Relaxed));
+            tracing::info!(
+                "title memory by address, arenas since the last line (VICTORY_MEMORY_ARENAS_AHEAD=1): {made} made ahead in \
+                 {:.1} ms on their thread ({failed} could not be had there), {} taken from its slot, {} made on a recording \
+                 thread under the mutex; one {} parked",
+                micros as f64 / 1000.0,
+                s.arenas_made[0],
+                s.arenas_made[1],
+                if self.ahead.is_some() { "is" } else { "is not" }
+            );
+        }
         self.stats.from = Some((now, self.frame));
     }
 }
@@ -903,11 +1432,51 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
+    let builds = use_ != Use::Reads;
+    // A call that names nothing new needs nothing under the lock
+    // ([`quiet`]). The size key is given first: it is the list's alone.
+    // (Not while the diagnostics trace or dump look at every call.)
+    #[cfg(feature = "diagnostics")]
+    let looked_at = trace::on() || dump::folder().is_some();
+    #[cfg(not(feature = "diagnostics"))]
+    let looked_at = false;
+    let mut judged_quiet = false;
+    if quiet() != Quiet::Off && !looked_at {
+        if builds && sizes_wait() && asks_size(written, constants, threads) {
+            list.first_use(SIZES);
+        }
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        if let Some(ready) = quiet_call(|key| list.used(key), heap_key, addresses, written, constants, builds) {
+            if quiet() == Quiet::On {
+                QUIET_STATS[usize::from(builds)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(ready);
+            }
+            judged_quiet = true;
+        }
+    }
+    // With `VICTORY_MEMORY_QUIET=check`: whether this call did anything
+    // under the lock (a key's first use, the frame's first look, an arena,
+    // a heap's run or a view).
+    let did = std::cell::Cell::new(false);
+    let first_use = |key: usize| {
+        let first = list.first_use(key);
+        did.set(did.get() | first);
+        first
+    };
+    let asked = std::time::Instant::now();
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
+    if quiet() != Quiet::Off {
+        let directory = &m.directory.1;
+        READY_AT.get_or_init(|| (directory.gpu(directory.span().0), m.faults.2));
+        if judged_quiet {
+            QUIET_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            QUIET_STATS[4].fetch_add(asked.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     let frame = crate::frame::current();
     if m.frame != frame {
         m.frame = frame;
@@ -917,52 +1486,58 @@ pub(crate) fn ready(
         m.report();
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
+        // (After the look: a quiet call finds it done.)
+        FRAME_LOOKED.store(frame, std::sync::atomic::Ordering::Release);
+        did.set(true);
     }
     #[cfg(feature = "diagnostics")]
     if use_ != Use::Reads {
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
-    let builds = use_ != Use::Reads;
-    if builds && sizes_wait() && asks_size(written, constants, threads) {
+    // (Given before the lock with a quiet switch.)
+    if quiet() == Quiet::Off && builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {
+        did.set(true);
+    }
+    // The next arena made ahead while there is still room ([`arenas_ahead`]).
+    if builds && arenas_ahead() && m.ahead.is_none() && want_ahead(m.free.len(), m.pages.len(), m.copies.len()) {
+        wake_ahead();
+    }
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
-    // a frame with the same arguments.
-    const READ: usize = usize::MAX - 0x6d;
-    let named = |kind: usize, at: u64| list.first_use(usize::MAX - (kind << 26) - (at / PAGE) as usize);
+    // a frame with the same arguments. (The keys change together with
+    // `quiet_call`'s.)
+    let named = |kind: usize, at: u64| first_use(page_key(kind, at));
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units (the builder's alone). A constant that only
     // looks like one names memory nothing reads; one that is not the title's
     // memory is refused.
     let held = |m: &Memory| m.pages.len() as u64;
     let before = held(m);
-    for (i, &c) in constants.iter().enumerate() {
-        if let Some(&high) = constants.get(i + 1)
-            && (1..=0x1F).contains(&high)
-            && c >= 0x1_0000
-        {
-            let at = u64::from(c) | u64::from(high) << 32;
-            if named(1, at) {
-                m.ready(at, 1);
-            }
+    constant_addresses(constants, builds, |at| {
+        if named(1, at) {
+            m.ready(at, 1);
         }
-        if builds && (0x0100_0000..0x2000_0000).contains(&c) {
-            let at = u64::from(c) << 8;
-            if named(1, at) {
-                m.ready(at, 1);
-            }
-        }
-    }
+    });
     let mut came = [held(m) - before, 0, 0, 0];
+    // (`possible`'s time in this section, for [`ask_runs`]'s line.)
+    let asked_before = m.stats.asks[0];
+    let views_started = ask_runs().then(std::time::Instant::now);
+    // With [`ask_runs`] a page held already is not asked about again.
+    let held_page = |m: &mut Memory, page: u64| {
+        let held = ask_runs() && m.pages.contains_key(&page);
+        m.stats.asks[5] += u64::from(held);
+        held
+    };
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
         // (Several structures to a page.)
         let mut packed = false;
         if builds
-            && list.first_use(usize::MAX - (3 << 33) - (at >> 8) as usize)
+            && first_use(view_key(at))
             && crate::shadow::in_buffer(at, 1).is_none()
-            && m.possible(at / PAGE)
+            && (held_page(m, at / PAGE) || m.possible(at / PAGE))
         {
             // What it needs, as far as it is known now; the rest when the
             // list is submitted ([`Memory::land`]).
@@ -982,15 +1557,21 @@ pub(crate) fn ready(
             list.defer_host(move || {
                 if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     m.land(at);
+                    // (Landing may have placed pages from the free ones.)
+                    note_top_up(m);
                 }
             });
+            let started = ask_runs().then(std::time::Instant::now);
             m.bring_up(list);
+            if let Some(started) = started {
+                m.stats.asks[4] += started.elapsed().as_micros() as u64;
+            }
         }
-        if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
+        if builds && written.contains(&at) && first_use(written_key(at)) {
             if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
                 && len <= BACK
                 && use_ == (Use::Builds { back: true })
-                && list.first_use(usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize)
+                && first_use(usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize)
             {
                 m.small(list, start, len);
             }
@@ -1013,7 +1594,11 @@ pub(crate) fn ready(
         match crate::shadow::in_buffer(at, 1) {
             Some(_) => {
                 m.ready(at, 1);
+                let started = ask_runs().then(std::time::Instant::now);
                 m.named_in_upload(at);
+                if let Some(started) = started {
+                    m.stats.asks[3] += started.elapsed().as_micros() as u64;
+                }
                 came[3] += held(m).saturating_sub(before);
             }
             None => {
@@ -1025,32 +1610,43 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
+    m.stats.asks[2] += m.stats.asks[0] - asked_before;
+    if let Some(started) = views_started {
+        m.stats.asks[6] += started.elapsed().as_micros() as u64;
+    }
     let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
+    let run = HEAPS.read().unwrap_or_else(|e| e.into_inner()).get(&key).copied();
+    let (base, made) = match run {
+        Some(run) => run,
         None => {
             // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
+            let Some(base) = heap.dynamic(COPIES + 1) else {
+                note_top_up(m);
+                return None;
+            };
             // Every slot of the run: a number shows no view of another kind.
             for n in 0..=COPIES {
                 heap.null_raw_uav_at(base + n);
             }
+            did.set(true);
             (base, 0)
         }
     };
     for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
         let (_, len) = shadow.span();
         heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+        did.set(true);
     }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
+    // (After the views are in the heap: a quiet call may use them.)
+    HEAPS.write().unwrap_or_else(|e| e.into_inner()).insert(key, (base, m.copies.len() as u32));
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which
     // may run after this one's (structures unpacked from zeros, and then
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
-    let first_read = list.first_use(READ);
-    if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
+    let first_read = first_use(READ);
+    if first_use(copies_key(m.copies.len())) {
         m.bring_up(list);
     }
     if first_read {
@@ -1061,6 +1657,10 @@ pub(crate) fn ready(
     #[cfg(feature = "diagnostics")]
     if use_ == Use::Reads {
         m.dump.walked(addresses);
+    }
+    note_top_up(m);
+    if judged_quiet && did.get() {
+        QUIET_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let directory = &m.directory.1;
     Some(Ready {
@@ -1086,7 +1686,7 @@ mod trace {
         said: u32,
     }
 
-    fn on() -> bool {
+    pub(super) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_TRACE").is_some_and(|v| v == "1"))
     }
@@ -1192,7 +1792,7 @@ mod dump {
         }
     }
 
-    fn folder() -> Option<&'static std::path::PathBuf> {
+    pub(super) fn folder() -> Option<&'static std::path::PathBuf> {
         static FOLDER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
         FOLDER.get_or_init(|| std::env::var_os("VICTORY_MEMORY_DUMP").map(Into::into)).as_ref()
     }
@@ -1276,6 +1876,72 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call is quiet only when its list used every key the long way gives
+    /// it: both constant forms (the second only when it builds), the view,
+    /// written and page keys of root views above 4 GiB, the copies key for
+    /// the present count and READ.
+    #[test]
+    fn a_call_is_quiet_only_with_every_key_used() {
+        let (low, high, units) = (0x2234_0000u32, 0x3u32, 0x0200_0000u32);
+        let constants = [low, high, units];
+        let (view, other, small) = (0x5_0000_0100u64, 0x6_0000_0000u64, 0x8000u64);
+        let mut seen = Vec::new();
+        constant_addresses(&constants, true, |at| seen.push(at));
+        assert_eq!(seen, vec![0x3_2234_0000, u64::from(units) << 8]);
+        seen.clear();
+        constant_addresses(&constants, false, |at| seen.push(at));
+        assert_eq!(seen, vec![0x3_2234_0000]);
+        let every = |builds: bool| {
+            let mut keys = std::collections::HashSet::from([READ, copies_key(2), page_key(1, 0x3_2234_0000)]);
+            if builds {
+                keys.extend([page_key(1, u64::from(units) << 8), view_key(view), written_key(view), view_key(other)]);
+            }
+            keys.extend([page_key(2, view), page_key(2, other)]);
+            keys
+        };
+        let (addresses, written) = ([view, other, small], [view]);
+        for builds in [false, true] {
+            let keys = every(builds);
+            assert!(keys_used(|k| keys.contains(&k), &addresses, &written, &constants, builds, 2));
+            // A new copy numbered since: the long way brings every copy up.
+            assert!(!keys_used(|k| keys.contains(&k), &addresses, &written, &constants, builds, 3));
+            // Any key missing sends the call the long way.
+            for missing in &keys {
+                assert!(!keys_used(|k| k != *missing && keys.contains(&k), &addresses, &written, &constants, builds, 2));
+            }
+        }
+        // A reading call is not asked the builder's keys.
+        let reads = every(false);
+        assert!(!reads.contains(&view_key(view)));
+    }
+
+    /// What is noted for a submission is whole pages of the copy, cut to its
+    /// span, and runs of one copy that meet are joined.
+    #[test]
+    fn landed_pages_are_whole_and_joined_by_copy() {
+        let page = PAGE as usize;
+        let first = 16 * page;
+        assert_eq!(whole_pages(first + 10, first + 20, first, 4 * page), Some((first, first + page)));
+        assert_eq!(whole_pages(first - 10, first + page + 1, first, 4 * page), Some((first, first + 2 * page)));
+        assert_eq!(whole_pages(first + 3 * page + 1, first + 9 * page, first, 4 * page), Some((first + 3 * page, first + 4 * page)));
+        assert_eq!(whole_pages(first + 8, first + 8, first, 4 * page), None);
+        assert_eq!(whole_pages(first + 5 * page, first + 6 * page, first, 4 * page), None);
+        let runs = vec![(2, 'b', 0, 10), (1, 'a', 20, 30), (1, 'a', 0, 10), (1, 'a', 10, 15), (2, 'b', 5, 40)];
+        assert_eq!(joined(runs), vec![('a', 0, 15), ('a', 20, 30), ('b', 0, 40)]);
+    }
+
+    /// An arena is wanted ahead while fewer than twice the spare pages are
+    /// free, and only with room for all of its pages and for its number.
+    #[test]
+    fn an_arena_is_wanted_ahead_only_with_room_for_it() {
+        let arena = (ARENA / PAGE) as usize;
+        assert!(want_ahead(SPARE, 0, 1));
+        assert!(!want_ahead(2 * SPARE, 0, 1));
+        assert!(want_ahead(0, MOST - arena, 1));
+        assert!(!want_ahead(0, MOST - arena + 1, 1));
+        assert!(!want_ahead(0, 0, COPIES as usize));
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

@@ -9,24 +9,23 @@ publish.workspace = true
 
 [dependencies]
 victory-core.workspace = true
-victory-formats.workspace = true
 victory-pe.workspace = true
 victory-loader.workspace = true
 victory-hle.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 victory-game.workspace = true
+victory-formats.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
-mimalloc = { version = "0.1.52", default-features = false, optional = true }
 
 [features]
-default = ["mimalloc"]
-# mimalloc (MIT) as the global allocator instead of the Windows heap: the submitting thread spent
-# about a quarter of its samples in the Windows heap (its lock shared by some 30 busy threads).
-mimalloc = ["dep:mimalloc"]
+# Exports D3D12SDKVersion/D3D12SDKPath for the D3D12 Agility SDK (Windows 10;
+# src/agility.rs). Needs D3D12\D3D12Core.dll beside victory.exe
+# (scripts/get-agility-sdk.ps1), or D3D12 does not start at all.
+agility-sdk = []
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
@@ -35,9 +34,6 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
-# Only for a build with `-Cprofile-generate` (profile-guided optimization): writes the profile
-# every `VICTORY_PGO_DUMP_SECS` seconds (default 20), as the game is ended without a clean exit.
-pgo = []
 
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
-﻿//! Two presented planes as one image: the console's display puts the second
+//! Two presented planes as one image: the console's display puts the second
 //! (the interface) over the first (the scene), each scaled to the screen.
-//! Grand Theft Auto VI presents so on Series S.
+//! The game presents so on Series S.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -10,32 +10,67 @@ use windows::core::{PCSTR, s};
 
 use crate::host::Host;
 
+// The root signature is made by `root_signature`, not taken from the shader:
+// under Wine `D3DCompile` is vkd3d-shader's, which embeds no `[RootSignature]`.
+/// Display-space lift of dark scene pixels, before the interface is blended.
+/// Zero preserves the title's output; the largest accepted lift is 0.3.
+fn shadow_lift() -> f32 {
+    std::env::var("VICTORY_SHADOW_LIFT")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 0.3)
+}
+
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
+cbuffer Settings : register(b0) { float shadow_lift; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
-[RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
     V v;
     v.uv = float2((id << 1) & 2, id & 2);
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
-[RootSignature(RS)]
+// Bit-level NaN/Inf-safe saturate (from aki-gta6/aki-runtime 33c21b9 via ProjectLeonida/mandy a8d2f48):
+// plain saturate(NaN) evaluates to 0.0 (black specks / black sun).
+float clean1(float x) {
+#if CLEAN
+    return (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u ? 1.0 : saturate(x);
+#else
+    return saturate(x);
+#endif
+}
+float3 clean(float3 x) {
+    return float3(clean1(x.r), clean1(x.g), clean1(x.b));
+}
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    // Preserve bright and saturated highlights. The overlay is blended only
+    // afterwards, so opaque phone/interface pixels retain their own colour.
+    float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
+    s.rgb += shadow_lift * dark * dark;
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
 "#;
+
+/// Whether the composer's clamp keeps a NaN from coming out black
+/// (`VICTORY_COMPOSE_NAN=0`: plain `saturate`, as before).
+fn clean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPOSE_NAN").is_none_or(|v| v != "0"))
+}
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
+    shadow_lift: f32,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Composer {}
@@ -43,13 +78,15 @@ unsafe impl Send for Composer {}
 unsafe impl Sync for Composer {}
 
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+    let source = format!("#define CLEAN {}\n{SOURCE}", u8::from(clean()));
     let mut code: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; the out pointer is
-    // ours.
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: the source and names live through the call; the out pointers
+    // are ours, and the error blob is read in full before it is released.
     unsafe {
-        D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+        let compiled = D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
             s!("compose"),
             None,
             None,
@@ -58,25 +95,109 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
             0,
             0,
             &mut code,
-            None,
-        )?;
+            Some(&mut errors),
+        );
+        if let Err(e) = compiled {
+            if let Some(errors) = errors {
+                let text = std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize());
+                tracing::warn!("two-plane composer: {}", String::from_utf8_lossy(text));
+            }
+            return Err(e);
+        }
     }
     code.ok_or_else(windows::core::Error::empty)
 }
 
+/// The composer's root signature: the two planes as a table of two SRVs at
+/// t0 for the pixel shader, one root constant at b0 (the shadow lift), and a linear, clamping sampler at s0 (what the
+/// root signature string it replaces gave, with that string's defaults).
+fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    let range = D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 2,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+        OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+    };
+    let table = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+    };
+    // b0: the shadow lift, one constant for the pixel shader.
+    let lift = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 1 },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+    };
+    let params = [table, lift];
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 16,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+        BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE,
+        MinLOD: 0.0,
+        MaxLOD: D3D12_FLOAT32_MAX,
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: 1,
+                pStaticSamplers: &sampler,
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            },
+        },
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    let mut error: Option<ID3DBlob> = None;
+    // SAFETY: `desc` points at the live `params`, `range` and `sampler`; the
+    // blobs are read in full before they are released.
+    unsafe {
+        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
+            if let Some(error) = error {
+                let text = std::slice::from_raw_parts(error.GetBufferPointer().cast::<u8>(), error.GetBufferSize());
+                tracing::warn!("two-plane composer root signature: {}", String::from_utf8_lossy(text));
+            }
+            return Err(e);
+        }
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
+    }
+}
+
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        Self::for_device(&host.device, format, shadow_lift())
+    }
+
+    fn for_device(
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        shadow_lift: f32,
+    ) -> windows::core::Result<Self> {
         let (vs, ps) = (
             compile(s!("vs"), s!("vs_5_1"))?,
             compile(s!("ps"), s!("ps_5_1"))?,
         );
-        // SAFETY: the blobs' own bytes, alive through the calls.
+        // SAFETY: the blobs, alive through the calls.
         unsafe {
-            let bytes = |b: &ID3DBlob| {
-                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-            };
-            let device = &host.device;
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
+            let root = root_signature(device)?;
             let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: b.GetBufferPointer(),
                 BytecodeLength: b.GetBufferSize(),
@@ -109,24 +230,9 @@ impl Composer {
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+                shadow_lift,
             })
         }
-    }
-
-    pub(crate) fn reserve(&mut self, host: &Host, slot: usize) -> windows::core::Result<()> {
-        while self.views.len() <= slot {
-            let heap = unsafe {
-                host.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: 2,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })?
-            };
-            self.views.push(heap);
-        }
-        Ok(())
     }
 
     /// Each presenter command-list slot owns its own pair of SRVs. The swap
@@ -141,7 +247,18 @@ impl Composer {
         back: &ID3D12Resource,
         (width, height): (u32, u32),
     ) -> windows::core::Result<()> {
-        self.reserve(host, slot)?;
+        while self.views.len() <= slot {
+            let heap = unsafe {
+                host.device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })?
+            };
+            self.views.push(heap);
+        }
         let views = &self.views[slot];
         // SAFETY: an open list; the views are made in slots no frame in flight
         // reads; live textures.
@@ -174,6 +291,7 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
+            list.SetGraphicsRoot32BitConstant(1, self.shadow_lift.to_bits(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -218,6 +336,214 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
 #[cfg(all(test, feature = "diagnostics"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_lift_preserves_highlights_and_opaque_ui_on_warp() {
+        use crate::indirect::tests::WarpHarness;
+        // Black, dark gray, a bright neutral, a saturated highlight, opaque
+        // phone/UI, and a translucent overlay over black, respectively.
+        let scenes = [
+            [0.0; 4],
+            [0.1, 0.1, 0.1, 1.0],
+            [0.8, 0.8, 0.8, 1.0],
+            [0.8, 0.0, 0.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+        ];
+        let overlays = [
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.1, 0.2, 0.3, 1.0],
+            [0.0, 0.25, 0.0, 0.5],
+        ];
+        for lift in [0.0f32, 0.03] {
+            let mut gpu = WarpHarness::new().expect("a D3D12 WARP adapter");
+            let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            let composer = Composer::for_device(&gpu.device, format, lift).unwrap();
+            let (readback, mapped, _) = gpu.shared_buffer(256);
+            // SAFETY: every resource and descriptor remains alive until the
+            // harness fence completes; all transitions and view formats agree.
+            unsafe {
+                let texture = || {
+                    let mut texture = None;
+                    gpu.device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES {
+                                Type: D3D12_HEAP_TYPE_DEFAULT,
+                                ..Default::default()
+                            },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                Width: 6,
+                                Height: 1,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                Format: format,
+                                SampleDesc: DXGI_SAMPLE_DESC {
+                                    Count: 1,
+                                    Quality: 0,
+                                },
+                                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                ..Default::default()
+                            },
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            None,
+                            &mut texture,
+                        )
+                        .unwrap();
+                    texture.unwrap()
+                };
+                let base: ID3D12Resource = texture();
+                let overlay = texture();
+                let output = texture();
+                let rtvs: ID3D12DescriptorHeap = gpu
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                        NumDescriptors: 3,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let views: ID3D12DescriptorHeap = gpu
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let rtv_step = gpu
+                    .device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
+                    as usize;
+                let rtv = |i| D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: rtvs.GetCPUDescriptorHandleForHeapStart().ptr + i * rtv_step,
+                };
+                let l = &gpu.list;
+                for (i, resource) in [&base, &overlay, &output].iter().enumerate() {
+                    gpu.device.CreateRenderTargetView(*resource, None, rtv(i));
+                }
+                for (i, colors) in [&scenes, &overlays].iter().enumerate() {
+                    for (x, color) in colors.iter().enumerate() {
+                        l.ClearRenderTargetView(
+                            rtv(i),
+                            color,
+                            Some(&[windows::Win32::Foundation::RECT {
+                                left: x as i32,
+                                right: x as i32 + 1,
+                                top: 0,
+                                bottom: 1,
+                            }]),
+                        );
+                    }
+                }
+                let srv_step = gpu
+                    .device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize;
+                for (i, resource) in [&base, &overlay].iter().enumerate() {
+                    gpu.device.CreateShaderResourceView(
+                        *resource,
+                        None,
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + i * srv_step,
+                        },
+                    );
+                }
+                l.ResourceBarrier(&[
+                    crate::host::transition(
+                        &base,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    ),
+                    crate::host::transition(
+                        &overlay,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    ),
+                ]);
+                l.OMSetRenderTargets(1, Some(&rtv(2)), false, None);
+                l.SetDescriptorHeaps(&[Some(views.clone())]);
+                l.SetGraphicsRootSignature(&composer.root);
+                l.SetPipelineState(&composer.pso);
+                l.SetGraphicsRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+                l.SetGraphicsRoot32BitConstant(1, composer.shadow_lift.to_bits(), 0);
+                l.IASetPrimitiveTopology(
+                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                );
+                l.RSSetViewports(&[D3D12_VIEWPORT {
+                    Width: 6.0,
+                    Height: 1.0,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]);
+                l.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                    left: 0,
+                    right: 6,
+                    top: 0,
+                    bottom: 1,
+                }]);
+                l.DrawInstanced(3, 1, 0, 0);
+                l.ResourceBarrier(&[crate::host::transition(
+                    &output,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let destination = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format,
+                                Width: 6,
+                                Height: 1,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let source = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&output),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
+                };
+                l.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+                gpu.submit_and_wait();
+                let actual = std::slice::from_raw_parts(mapped, 24);
+                // Render-target clears quantize the input before composition.
+                let quantize = |v: f32| (v * 255.0).round() / 255.0;
+                for x in 0..6 {
+                    let s = scenes[x].map(quantize);
+                    let o = overlays[x].map(quantize);
+                    let dark = (1.0 - 2.0 * s[0].max(s[1]).max(s[2])).clamp(0.0, 1.0);
+                    for channel in 0..4 {
+                        let expected = if channel == 3 {
+                            255
+                        } else {
+                            ((o[channel] + (s[channel] + lift * dark * dark) * (1.0 - o[3]))
+                                .clamp(0.0, 1.0)
+                                * 255.0)
+                                .round() as u8
+                        };
+                        assert!(
+                            actual[x * 4 + channel].abs_diff(expected) <= 1,
+                            "lift={lift}, pixel={x}, channel={channel}: {actual:?}, expected {expected}"
+                        );
+                    }
+                }
+                eprintln!("shadow lift {lift}: WARP RGBA {actual:?}");
+            }
+        }
+    }
 
     #[test]
     fn composes_scaled_premultiplied_plane_on_gpu() {

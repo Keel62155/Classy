@@ -23,6 +23,15 @@ pub(super) struct Worker {
 // at a time (`&mut self`).
 unsafe impl Send for Worker {}
 
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // SAFETY: our event.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.event);
+        }
+    }
+}
+
 impl Worker {
     pub(super) fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Worker> {
         // SAFETY: plain object creation.
@@ -283,7 +292,8 @@ pub(super) fn to_desc(d: &wire::Desc) -> D3D12_RESOURCE_DESC {
             Quality: d.samples[1],
         },
         Layout: D3D12_TEXTURE_LAYOUT(d.layout),
-        Flags: D3D12_RESOURCE_FLAGS(d.flags),
+        // The replay's heaps drop SHARED_CROSS_ADAPTER (play.rs, DROP); a resource keeping it is refused.
+        Flags: D3D12_RESOURCE_FLAGS(d.flags) & !D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
     }
 }
 

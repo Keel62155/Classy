@@ -1,3 +1,10 @@
+//! ScriptHook VI host adapter, ported from a GPL-3.0-or-later VIctory fork (CREDITS.md; docs/scripthook-host.md).
+//! Off unless `VICTORY_SCRIPTHOOK=1`: it then loads a ScriptHook VI core the user built locally
+//! (`<VICTORY_SCRIPTHOOK_DIR or ..\scripthook>\shvi\shvi_core.dll`) and starts it before the title runs.
+//! ScriptHook VI has no licence: none of its code or binaries is part of Classy. Without it the
+//! run goes on as before; the world rows of the F1 menu (densities, draw distances, vehicle detail)
+//! then do nothing.
+
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -20,7 +27,7 @@ type HostedStart = unsafe extern "C" fn(*const TitleInfo) -> i32;
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LoadLibraryExW(path: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
-    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> usize;
     fn FreeLibrary(module: *mut c_void) -> i32;
 }
 
@@ -43,7 +50,7 @@ pub(crate) fn start(title_dir: &Path, base: usize, size: u64, timestamp: u32) {
         return;
     }
     if timestamp != SUPPORTED_TIMESTAMP {
-        eprintln!("ScriptHook VI skipped: unsupported title timestamp {timestamp}.");
+        victory_hle::tracing::warn!("ScriptHook VI skipped: unsupported title timestamp {timestamp}.");
         return;
     }
     let paths = || -> std::io::Result<_> {
@@ -61,7 +68,7 @@ pub(crate) fn start(title_dir: &Path, base: usize, size: u64, timestamp: u32) {
     let (root, dll) = match paths() {
         Ok(paths) => paths,
         Err(error) => {
-            eprintln!("ScriptHook VI skipped: {error}.");
+            victory_hle::tracing::warn!("ScriptHook VI skipped: {error}.");
             return;
         }
     };
@@ -75,7 +82,7 @@ pub(crate) fn start(title_dir: &Path, base: usize, size: u64, timestamp: u32) {
         )
     };
     if module.is_null() {
-        eprintln!(
+        victory_hle::tracing::warn!(
             "ScriptHook VI could not load the local core: {}.",
             std::io::Error::last_os_error()
         );
@@ -83,10 +90,10 @@ pub(crate) fn start(title_dir: &Path, base: usize, size: u64, timestamp: u32) {
     }
     // SAFETY: this is a live module and the export name is a C string.
     let entry = unsafe { GetProcAddress(module, c"victory_on_title_mapped".as_ptr().cast()) };
-    if entry.is_null() {
+    if entry == 0 {
         // SAFETY: no exported function has been called and this is our loader reference.
         unsafe { FreeLibrary(module) };
-        eprintln!("ScriptHook VI skipped: the local core has no hosted startup export.");
+        victory_hle::tracing::warn!("ScriptHook VI skipped: the local core has no hosted startup export.");
         return;
     }
 
@@ -103,13 +110,13 @@ pub(crate) fn start(title_dir: &Path, base: usize, size: u64, timestamp: u32) {
     // SAFETY: the named export has the published hosted ABI. The caller keeps
     // the bound image mapped throughout execution. Keep the loaded DLL alive
     // because hosted startup may have started a worker or installed callbacks.
-    let result = unsafe { std::mem::transmute::<*mut c_void, HostedStart>(entry)(&info) };
+    let result = unsafe { std::mem::transmute::<usize, HostedStart>(entry)(&info) };
     if result == 0 {
-        eprintln!(
+        victory_hle::tracing::info!(
             "ScriptHook VI accepted hosted startup. See the local shvi.log for initialization."
         );
     } else {
-        eprintln!(
+        victory_hle::tracing::warn!(
             "ScriptHook VI rejected hosted startup with code {result}. Continuing the title."
         );
     }

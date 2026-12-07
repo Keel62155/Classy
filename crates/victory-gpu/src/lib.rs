@@ -15,10 +15,10 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#[cfg(all(test, windows, feature = "agility-sdk"))]
+mod agility_tests;
 #[cfg(windows)]
-/// The DirectX 12 Agility SDK beside the executable, if there (`agility::load`).
-#[cfg(windows)]
-pub mod agility;
+mod ahead;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
@@ -36,19 +36,40 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+#[cfg(windows)]
 pub mod external;
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
+mod gpudetile;
+#[cfg(windows)]
+mod heap_marks;
+/// The graphics heap fed from the title's announcements (`VICTORY_HEAP_FEED=shadow`; LARP's heap feed, begun).
+#[cfg(windows)]
+pub mod heapfeed;
+mod heapscatter;
+#[cfg(windows)]
 mod host;
+/// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
+/// (read by the input module).
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// F1 presses seen by the settings menu's key thread (from Whiplash / VIctory-ALFRED).
+pub static F1_PRESSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
+/// module reads the file again when it changes.
+pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
 mod port;
+#[cfg(windows)]
+mod port_cbv;
+#[cfg(windows)]
+mod port_rt;
 #[cfg(windows)]
 mod land;
 pub mod list;
@@ -68,48 +89,31 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+mod rootsig;
 pub mod resource;
+pub mod save_share;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
+mod sampled;
+#[cfg(windows)]
 pub mod shader_cache;
-#[cfg(windows)]
-pub mod streamline;
-#[cfg(windows)]
-pub mod save_share;
-#[cfg(windows)]
-pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Ask the window thread to refresh cursor confinement after a settings change.
-#[cfg(windows)]
-pub const REFRESH_MOUSE_CAPTURE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
-
-#[cfg(windows)]
-pub fn mouse_capture_enabled() -> bool {
-    std::env::var_os("VICTORY_MOUSE_CAPTURE").is_some_and(|value| value == "1")
-        && !SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(windows)]
-pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(windows)]
-pub use cores::title_affinity;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 mod ownership;
 #[cfg(windows)]
-mod ofg;
-#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
-mod switch;
-// (In release builds too: same-scene A/B of runtime switches, `VICTORY_AB`.)
 #[cfg(windows)]
+pub mod streamline;
+mod switch;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]
 mod tdr;
@@ -127,6 +131,11 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+pub use host::log_defrag_counters;
+/// Reserves the address space for memory shaders read by address; call it
+/// first thing, before the process's other allocations can fill [4 GiB, 2^37).
+#[cfg(windows)]
+pub use upload::reserve_space as reserve_upload_space;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -140,17 +149,51 @@ pub fn switched(switch: &str) -> Option<bool> {
 pub fn frame_phase() -> u32 {
     copystat::phase()
 }
+
+/// For a run of the title, not for the tools: the process on the cores with the larger
+/// last-level cache, where a processor has them on one half (`VICTORY_CACHE_CORES`).
+#[cfg(windows)]
+pub fn place_process() {
+    cores::place_process();
+}
+
+/// For a thread of another crate below the frame's in priority (DirectStorage's): on the
+/// half the process was not placed on ([`place_process`]); nothing where it was not.
+#[cfg(windows)]
+pub fn keep_off_the_frames_cores(what: &str) {
+    cores::keep_off_the_frames_cores(what);
+}
+
+/// The logical processors [`keep_off_the_frames_cores`] leaves a thread on.
+pub fn off_the_frames_cores() -> usize {
+    #[cfg(windows)]
+    {
+        cores::off_the_frames_cores()
+    }
+    #[cfg(not(windows))]
+    {
+        std::thread::available_parallelism().map_or(4, |n| n.get())
+    }
+}
+
+/// Frames the title has begun (its frame waits that ended), for logs.
+pub fn frames_begun() -> u64 {
+    frame::current()
+}
+
+/// Submissions to the card started since the start, for the app's hang watch: frames can go on
+/// beginning while the thread that submits stands.
+#[cfg(windows)]
+pub fn submissions_started() -> u64 {
+    host::submissions().0
+}
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
+pub use shadow::title_memory_write_combined;
+#[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
+    SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
+    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
+    title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views, writing as kernel_will_write,
 };
-
-#[cfg(windows)]
-pub fn remember_launch_environment() { host::menu::remember_launch_environment(); }
-
-#[cfg(windows)]
-pub fn settings_menu_key(key: u16) { host::menu::controller_key(key); }

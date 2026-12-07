@@ -1,0 +1,60 @@
+From 981e2bee35a64ee657ede84c0d73d0ed58ccc780 Mon Sep 17 00:00:00 2001
+From: Classy <local@localhost>
+Date: Sat, 5 Dec 2026 13:29:59 -0500
+Subject: [PATCH] NVIDIA: trim the constant code table to the bytes after the
+ code
+
+LARP's code_dword trim (github.com/gamingwithhomie/larp 84f8870,
+larp-shader emit/lower.rs, GPL-3.0-or-later): a code table whose lowest
+address lay below the end of the instructions took the instructions in,
+4432 and 4592 dwords for 77a7af30c430cd16 and d9978c76c746d809, which NVIDIA
+keeps per thread in local memory (about 18 KB). Offline check on the
+RTX 4060 host (32-lane waves): both programs' cache entries shrink
+(95,868 -> 69,216 and 87,457 -> 56,213 bytes, validator-signed DXBC); two
+control programs are byte-identical. Changes the translator key: one full
+shader re-warm.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/lower.rs | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index c526f83..cfe328b 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -2503,6 +2503,31 @@ impl<'a> Lower<'a> {
+                     .map(|a| a.offset & !3)
+                     .min()
+                     .ok_or("a code table")?;
++                // The table is what the compiler appends after the last
++                // instruction. An address whose constant part lies lower
++                // (the `s_getpc_b64` base with the table's offset in its
++                // computed term) took the instructions in as well: 4432
++                // and 4592 dwords for 77a7af30c430cd16 and d9978c76c746d809,
++                // that now keep 165 and 158. The host keeps the array per
++                // thread in local memory (NVIDIA: 17744 and 18384 bytes), and
++                // that times the card's resident threads passes 2^32 bytes.
++                // (From LARP, github.com/gamingwithhomie/larp 84f8870,
++                // `larp-shader` `emit/lower.rs` `code_dword`, GPL-3.0-or-later.)
++                let code_end = self
++                    .x
++                    .p
++                    .blocks
++                    .iter()
++                    .flat_map(|b| b.insts.iter())
++                    .map(|i| i.machine.offset + 4 * i.machine.words.len())
++                    .max()
++                    .unwrap_or(0) as u32;
++                // (No bytes after the instructions: keep the old table.)
++                let first = if (code_end as usize) < self.x.native.code.len() {
++                    first.max(code_end & !3)
++                } else {
++                    first
++                };
+                 let code = &self.x.native.code;
+                 let words: Vec<u32> = code
+                     .get(first as usize..)
+-- 
+2.56.0.windows.4
+

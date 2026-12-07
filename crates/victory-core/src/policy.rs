@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".victory-root";
 
-/// The source tree for the policy tests.
+/// The source tree used by this test.
 #[cfg(test)]
 fn compiled_workspace_root() -> PathBuf {
     // crates/victory-core -> workspace root
@@ -35,10 +35,11 @@ pub enum PolicyError {
 
 /// Returns `Ok` only if `path` is outside every VIctory source tree.
 ///
-/// A destination need not exist. Its resolved ancestors must have no source
-/// workspace marker, including when the destination is reached by a symlink.
+/// The path may be missing. Check its resolved ancestors for the source-tree
+/// marker so the same protection applies to the build checkout and other copies.
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
+
     for ancestor in resolved.ancestors() {
         if ancestor.join(ROOT_MARKER).is_file() {
             return Err(PolicyError::InsideRepo {
@@ -48,6 +49,13 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
         }
     }
     Ok(())
+}
+
+/// True if `path` is `root` or lies below it, after resolving symlinks and
+/// `..` (neither path has to exist yet). Compares whole components, so
+/// `cache-old` is not inside `cache`.
+pub fn is_within(path: &Path, root: &Path) -> Result<bool, PolicyError> {
+    Ok(resolve(path)?.starts_with(resolve(root)?))
 }
 
 /// Canonicalizes the longest existing prefix of `path` and re-appends the

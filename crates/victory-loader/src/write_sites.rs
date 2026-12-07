@@ -86,9 +86,9 @@ fn write_or_not(out: &mut Vec<u8>, stub: usize, code: &[u8], at: usize, len: usi
     out.extend([0xe3, u8::try_from(1 + len + 5).ok()?]); // jrcxz (jecxz) past the write
     out.push(0x59); // pop rcx
     out.extend(&code[..len]);
-    out.extend(crate::stubs::jump(stub + out.len(), at + len)?);
+    out.extend(crate::console_insn::jump(stub + out.len(), at + len)?);
     out.push(0x59);
-    out.extend(crate::stubs::jump(stub + out.len(), at + len)?);
+    out.extend(crate::console_insn::jump(stub + out.len(), at + len)?);
     Some(())
 }
 
@@ -205,7 +205,7 @@ fn or_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
     out.extend([0x0c, constant]); // or al, constant: the flags
     let back = |out: &mut Vec<u8>| {
         let from = stub + out.len();
-        out.extend(crate::stubs::jump(from, at + len)?);
+        out.extend(crate::console_insn::jump(from, at + len)?);
         Some(())
     };
     let mut write = vec![0x59, 0x58]; // pop rcx, pop rax
@@ -243,7 +243,7 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         }
         let at = base + offset;
         if room.is_none() {
-            room = crate::stubs::near(at).map(|place| (place, 0));
+            room = crate::console_insn::near(at).map(|place| (place, 0));
         }
         let Some((place, used)) = room.as_mut() else {
             return done;
@@ -255,10 +255,10 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
             tracing::warn!(image, offset = format_args!("{offset:#x}"), "not a write of the kind that can be looked at first");
             continue;
         };
-        let Some(jump) = crate::stubs::jump(at, to) else {
+        let Some(jump) = crate::console_insn::jump(at, to) else {
             continue;
         };
-        if *used + body.len() > crate::stubs::STUBS_LEN {
+        if *used + body.len() > crate::console_insn::STUBS_LEN {
             return done;
         }
         let mut old = 0;
@@ -346,7 +346,7 @@ mod tests {
                 let list = format!("other.dll {:x}\nT.dll 0x{at:x}\nt.dll {at:x}\nt.dll 5\nt.dll\n", at);
                 assert_eq!(apply("t.dll", second, 0x1000, &list), 1);
                 assert_eq!(std::ptr::read((second + at) as *const u8), 0xe9);
-                let (plain, changed): (F, F) = (std::mem::transmute(place), std::mem::transmute(second));
+                let (plain, changed) = (std::mem::transmute::<usize, F>(place), std::mem::transmute::<usize, F>(second));
                 for was in 0..=255u8 {
                     let mut bytes = [[0u8; 0x40]; 2];
                     bytes[0][0x31] = was;
@@ -422,7 +422,7 @@ mod tests {
                 if size == 0 {
                     continue;
                 }
-                let (plain, changed): (F, F) = (std::mem::transmute(place), std::mem::transmute(second));
+                let (plain, changed) = (std::mem::transmute::<usize, F>(place), std::mem::transmute::<usize, F>(second));
                 let data = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
                 for seed in 0..200u64 {
                     let value = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);

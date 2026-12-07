@@ -11,6 +11,7 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
+pub mod bink;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -18,8 +19,9 @@ pub mod dsp;
 pub mod dstorage;
 #[cfg(windows)]
 pub mod fidelityfx;
+/// The title's FidelityFX redirected to a PC DLL (`VICTORY_FSR_DLL`).
 #[cfg(windows)]
-pub mod fidelityfx_interpose;
+pub mod fidelityfx_pc;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;
@@ -65,11 +67,6 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(media::module());
     #[cfg(windows)]
     all.push(dstorage::module());
-    // Only when asked for: the title's own upscaler runs otherwise.
-    #[cfg(windows)]
-    if fidelityfx::enabled() {
-        all.push(fidelityfx::module());
-    }
     #[cfg(windows)]
     all.push(files::module());
     #[cfg(windows)]
@@ -81,5 +78,9 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    #[cfg(windows)]
+    if fidelityfx_pc::enabled() {
+        all.push(fidelityfx_pc::module());
+    }
     all
 }

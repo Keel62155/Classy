@@ -85,7 +85,8 @@ fn title_path(module: *mut c_void) -> Option<String> {
 
 /// `GetModuleFileName`'s contract: copy with a NUL; if it does not fit,
 /// truncate to the buffer, report `ERROR_INSUFFICIENT_BUFFER` and return
-/// the buffer size.
+/// the buffer size. A name that fits clears the last error, as the host
+/// does: titles tell a truncated name from a whole one by it.
 fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
     let Some(room) = out.len().checked_sub(1) else {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -98,8 +99,11 @@ fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return out.len() as u32;
     }
+    host::set_last_error(ERROR_SUCCESS);
     n as u32
 }
+
+const ERROR_SUCCESS: u32 = 0;
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
@@ -307,10 +311,11 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     } else {
         format!("{file}.dll")
     };
-    // The title's FidelityFX loader, redirected to the PC DLL
-    // (`VICTORY_FSR_DLL`), is never mapped from the title's folder.
+    // (Project Neptune VI 1.0.2) The title's FidelityFX loader and upscaler,
+    // redirected to the PC DLL (`VICTORY_FSR_DLL`), are never mapped from
+    // the title's folder.
     #[cfg(windows)]
-    if super::fidelityfx::replaces(&file)
+    if super::fidelityfx_pc::replaces(&file)
         && let Some(m) = registry().iter().find(|m| m.serves(&file))
     {
         if load {
@@ -358,10 +363,12 @@ fn refuse(file: &str) {
     static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let file = file.to_ascii_lowercase();
     let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-    if !refused.contains(&file) {
-        tracing::warn!(dll = file, "a host DLL outside the host policy: refused");
-        refused.push(file);
+    if refused.contains(&file) {
+        return;
     }
+    refused.push(file.clone());
+    drop(refused);
+    tracing::warn!(dll = file, from = %host::callers(), "a host DLL outside the host policy: refused");
 }
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
@@ -445,53 +452,6 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
-// (From Biskwit/VIctory-reloaded, c214714, GPL-3.0-or-later: the title's thread pins.)
-/// `GROUP_AFFINITY`.
-#[repr(C)]
-pub struct GroupAffinity {
-    mask: usize,
-    group: u16,
-    reserved: [u16; 3],
-}
-
-/// The title pins its threads as on the console: told to the GPU side
-/// (`victory_gpu::title_affinity`), which can keep our own threads off
-/// those processors (`VICTORY_AWAY_CORES`). `VICTORY_TITLE_AFFINITY=0`: the
-/// title's threads are left free to run anywhere (the call succeeds and
-/// changes nothing).
-pub extern "system" fn SetThreadGroupAffinity(
-    thread: *mut c_void,
-    affinity: *const GroupAffinity,
-    previous: *mut GroupAffinity,
-) -> i32 {
-    mod host {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            pub fn SetThreadGroupAffinity(
-                thread: *mut std::ffi::c_void,
-                affinity: *const super::GroupAffinity,
-                previous: *mut super::GroupAffinity,
-            ) -> i32;
-            pub fn GetThreadGroupAffinity(thread: *mut std::ffi::c_void, affinity: *mut super::GroupAffinity) -> i32;
-        }
-    }
-    static FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let free = *FREE.get_or_init(|| std::env::var_os("VICTORY_TITLE_AFFINITY").is_some_and(|v| v == "0"));
-    // SAFETY: the title passes its thread's handle, its asked affinity and
-    // room for the one before (or null), as for the real call.
-    unsafe {
-        if let Some(asked) = affinity.as_ref() {
-            #[cfg(windows)]
-            victory_gpu::title_affinity(asked.mask, asked.group);
-            tracing::debug!(mask = format_args!("{:#x}", asked.mask), group = asked.group, free, "the title pins a thread");
-        }
-        if free && !affinity.is_null() {
-            return if previous.is_null() { 1 } else { host::GetThreadGroupAffinity(thread, previous) };
-        }
-        host::SetThreadGroupAffinity(thread, affinity, previous)
-    }
-}
-
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -527,7 +487,6 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
-            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
@@ -777,6 +736,34 @@ mod tests {
         let mut small = [0u8; 4];
         assert_eq!(GetModuleFileNameA(module, small.as_mut_ptr(), 4), 4);
         assert_eq!(&small, &[b'C', b':', b'\\', 0]);
+    }
+
+    /// A name that fits clears the last error, as the host does: titles tell
+    /// a truncated name from a whole one by it.
+    #[cfg(windows)]
+    #[test]
+    fn a_module_name_that_fits_clears_the_last_error() {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        // SAFETY: this thread's last error.
+        let last_error = || unsafe { GetLastError() };
+        // SAFETY: sets this thread's last error.
+        let stale = || unsafe { SetLastError(ERROR_INSUFFICIENT_BUFFER) };
+        let base = 0x7200_0000_0000;
+        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
+        let module = base as *mut c_void;
+        let (mut wide, mut narrow) = ([0u16; 512], [0u8; 512]);
+        stale();
+        assert_eq!(GetModuleFileNameW(module, wide.as_mut_ptr(), 512), 17);
+        assert_eq!(last_error(), 0, "a title image, wide");
+        stale();
+        assert_eq!(GetModuleFileNameA(module, narrow.as_mut_ptr(), 512), 17);
+        assert_eq!(last_error(), 0, "a title image, narrow");
+        // An exact fit is whole too (17 characters and the NUL).
+        stale();
+        assert_eq!(GetModuleFileNameA(module, narrow.as_mut_ptr(), 18), 17);
+        assert_eq!(last_error(), 0);
+        assert_eq!(GetModuleFileNameA(module, narrow.as_mut_ptr(), 17), 17);
+        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
     }
 
     /// The title's arguments come right after the program, and the list ends

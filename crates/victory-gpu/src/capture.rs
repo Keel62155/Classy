@@ -47,7 +47,36 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    named
+        || n == F9_FRAME.load(std::sync::atomic::Ordering::Relaxed)
+        || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+}
+
+/// The frame F9 asked for (with a capture folder): treated as listed.
+static F9_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// At the present of `frame`, with a capture folder: F9 pressed (our window in front) asks for
+/// frame + 2, the first one recorded wholly after the press.
+fn poll_f9(frame: u64) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F9};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    if folder().is_none() {
+        return;
+    }
+    // SAFETY: a plain query.
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_F9)) } < 0;
+    if DOWN.swap(down, Relaxed) || !down {
+        return;
+    }
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    if process == std::process::id() {
+        F9_FRAME.store(frame + 2, Relaxed);
+        tracing::info!(frame = frame + 2, "F9: this frame and its targets are captured");
+    }
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to
@@ -126,6 +155,7 @@ static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u
 /// At the present of `frame`: the draws run on the host so far.
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
+    poll_f9(frame);
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
     if world_on()
@@ -180,7 +210,7 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
     }
     let png = encode(w, h, &raw);
     let path = folder.join(format!("{name}.png"));
-    match std::fs::write(&path, png) {
+    match std::fs::create_dir_all(folder).and_then(|()| std::fs::write(&path, png)) {
         Ok(()) => tracing::info!(path = %path.display(), "frame saved"),
         Err(e) => tracing::warn!(error = %e, path = %path.display(), "frame not saved"),
     }
@@ -383,83 +413,12 @@ pub(crate) fn dump_targets(frame: u64) {
         let texture = &copy.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
-        // Small volumes (colour tables, light volumes): their bytes as they are, with the
-        // layout beside them (`dump_volume`).
-        if d.SampleDesc.Count == 1
-            && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
-            && d.Width * u64::from(d.Height) * u64::from(d.DepthOrArraySize) <= 128 * 128 * 128
-        {
-            let state = copy.state.load(Relaxed);
-            dump_volume(host, texture, state, frame, i, *resource as crate::object::This, &d);
-            continue;
-        }
         if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
             continue;
         }
         // Every submission has run; the dump's list moves it there and back.
         let state = copy.state.load(Relaxed);
         dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d);
-    }
-}
-
-/// A 3D texture of frame `frame`, level 0, saved as `frame-<n>-<i>-<resource>-<w>x<h>x<d>-f<format>.raw`
-/// (rows as the card lays them out) and a `.txt` beside it with the row pitch, the slice
-/// pitch and the sizes, to read its values with a script.
-fn dump_volume(
-    host: &crate::host::Host,
-    texture: &ID3D12Resource,
-    state: u32,
-    frame: u64,
-    i: usize,
-    resource: crate::object::This,
-    d: &D3D12_RESOURCE_DESC,
-) {
-    let Some(folder) = folder() else { return };
-    let Ok(list) = host.new_list() else { return };
-    let state = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
-    let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    // SAFETY: an open list of ours and a live texture.
-    let read = unsafe {
-        if state != copy {
-            list.list.ResourceBarrier(&[crate::host::transition(texture, state, copy)]);
-        }
-        let read = read_back(&host.device, &list.list, texture);
-        if state != copy {
-            list.list.ResourceBarrier(&[crate::host::transition(texture, copy, state)]);
-        }
-        read
-    };
-    list.close();
-    host.execute(&[&list]);
-    let Some((buffer, footprint)) = read else { return };
-    let f = footprint.Footprint;
-    let bytes = f.RowPitch as usize * f.Height as usize * f.Depth as usize;
-    let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished; the mapping spans the footprint's rows and slices.
-    unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
-            return;
-        }
-        let raw = std::slice::from_raw_parts(data.cast::<u8>(), bytes);
-        let name = format!(
-            "frame-{frame}-{i:02}-{resource:?}-{}x{}x{}-f{}",
-            f.Width, f.Height, f.Depth, d.Format.0
-        );
-        let _ = std::fs::write(folder.join(format!("{name}.raw")), raw);
-        let _ = std::fs::write(
-            folder.join(format!("{name}.txt")),
-            format!(
-                "width {} height {} depth {} format {} row_pitch {} slice_pitch {}
-",
-                f.Width,
-                f.Height,
-                f.Depth,
-                d.Format.0,
-                f.RowPitch,
-                f.RowPitch as usize * f.Height as usize
-            ),
-        );
-        buffer.Unmap(0, None);
     }
 }
 
@@ -513,19 +472,6 @@ fn dump_one(
         }
         let pitch = f.RowPitch as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
-        // `VICTORY_DUMP_RAW=1`: the target's bytes too, for measuring its values (`.raw`, rows
-        // `pitch` bytes apart, the layout in the `.txt` beside it).
-        if std::env::var_os("VICTORY_DUMP_RAW").is_some_and(|v| v == "1")
-            && let Some(folder) = folder()
-        {
-            let name = format!("frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}", f.Width, f.Height, d.Format.0);
-            let _ = std::fs::write(folder.join(format!("{name}.raw")), rows);
-            let _ = std::fs::write(
-                folder.join(format!("{name}.txt")),
-                format!("width {} height {} format {} row_pitch {pitch}
-", f.Width, f.Height, d.Format.0),
-            );
-        }
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {
@@ -546,11 +492,19 @@ fn dump_one(
             };
             tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
         }
+        let name = format!(
+            "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
+            d.Width, d.Height, d.Format.0
+        );
+        // `VICTORY_DUMP_RAW=1`: the rows as read back too (`<name>-pitch<p>.raw`), for the values the
+        // PNG's normalization hides; targets up to 1500 texels wide.
+        if f.Width <= 1500
+            && std::env::var_os("VICTORY_DUMP_RAW").is_some_and(|v| v == "1")
+            && let Some(folder) = folder()
+        {
+            let _ = std::fs::write(folder.join(format!("{name}-pitch{pitch}.raw")), rows);
+        }
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
-            let name = format!(
-                "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
-                d.Width, d.Height, d.Format.0
-            );
             save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
         } else {
             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");

@@ -571,8 +571,9 @@ pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const 
 pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
 pub type SlPclSetMarker = unsafe extern "C" fn(u32, *const FrameToken) -> i32;
-/// `slReflexSleep(const FrameToken&)`.
-pub type SlReflexSleep = unsafe extern "C" fn(*const FrameToken) -> i32;
+
+/// Streamline reported a budget warning after a successful operation.
+pub const WARN_OUT_OF_VRAM: i32 = 39;
 
 /// The name of an `sl::Result`, for the log.
 pub fn result_name(code: i32) -> &'static str {

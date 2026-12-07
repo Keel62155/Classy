@@ -24,6 +24,8 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -42,9 +44,6 @@ pub(crate) fn counts() -> (u64, u64) {
 /// what it was told of the host. Not our executable: a rebuild of anything
 /// else used to translate every shader again.
 fn build() -> [u8; 32] {
-    // The view heap's null slot differs by host GPU: a translation cached
-    // without the clamp must not be served (`host_settings` below).
-    crate::descriptor::host::probe_view_limit();
     static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
         let limit = victory_shader::emit::loop_limit();
@@ -64,14 +63,15 @@ fn build() -> [u8; 32] {
         // executable had cached with the switch unset.
         for name in [
             "VICTORY_WAVE_WIDE",
+            "VICTORY_WAVE_WIDE_ONLY",
+            "VICTORY_WATER_VOLUME_PORTALS",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
-            "VICTORY_WAVE64_PAIRED",
-            "VICTORY_THREAD_TICKET",
-            "VICTORY_PAIRED_EXCLUDE",
-            "VICTORY_BVH_MISS",
+            "VICTORY_LANE_SPLIT",
+            "VICTORY_LDS_WRITE_ONLY_OK",
             "VICTORY_F16_NEAREST",
+            "VICTORY_FILTER_3D",
             "VICTORY_HELPER_OWN",
             "VICTORY_FIRSTLANE_OWN",
             "VICTORY_FIRST_HALF",
@@ -79,16 +79,72 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_BVH_MISS",
+            "VICTORY_NAN_SCRUB",
+            "VICTORY_THREAD_TICKET",
+            "VICTORY_LDS_LOOP_ATOMICS",
+            "VICTORY_LDS_BOUNDS",
+            // (Neptune 13af2d45) The NaN guard on colour exports and typed stores.
+            "VICTORY_NAN_GUARD",
+            "VICTORY_LDS_BOUNDS_EXEMPT",
+            // The paired Wave64 form (see CREDITS.md).
+            "VICTORY_WAVE64_PAIRED",
+            "VICTORY_PAIRED_EXCLUDE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
+            // The paired form's settings are keyed per program instead ([`host_shader`],
+            // `paired_key`): here as if unset, so the caches made with them unset stay valid.
+            let per_program = matches!(name, "VICTORY_WAVE64_PAIRED" | "VICTORY_PAIRED_EXCLUDE");
+            if let Some(value) = std::env::var_os(name)
+                && !per_program
+            {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
             bytes.push(0);
         }
+        // So is whether pixel programs keep the console's early depth test
+        // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
+        // translations cached without it are still served without it.
+        if victory_shader::emit::early_depth() {
+            tracing::info!(
+                "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
+            );
+            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
+            bytes.push(0);
+        }
+        // The defrag translation and LDS flag-region lowering are both
+        // enabled unless their switch is exactly "0".
+        for name in ["VICTORY_DEFRAG", "VICTORY_LDS_FLAGS"] {
+            bytes.push(u8::from(std::env::var_os(name).is_none_or(|v| v != "0")));
+        }
+        // And the sampled marks (`VICTORY_SAMPLED_MARKS=1`), only while they are on: texture
+        // reads mark their slot in those translations. Without this a cache made without them
+        // served unmarked shaders, no slot was ever marked, and `VICTORY_SAMPLED_EVICT=1` took
+        // textures still on screen for unread.
+        if victory_shader::emit::sampled_marks_on() {
+            bytes.extend_from_slice(b"VICTORY_SAMPLED_MARKS=1");
+            bytes.push(0);
+        }
+        // And the NaN scrub (`VICTORY_NAN_SCRUB=1`), only while it is on, as above.
+        if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
+        // bytes. Only when on, so the translations cached without it keep
+        // their key.
+        if victory_shader::emit::constants_raw() {
+            bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+        }
+        // Ray-tracing node tests answering no hit (`VICTORY_BVH_NO_HIT=1`,
+        // opt-in; off by default and never active with `VICTORY_BVH_BUILDER=1`).
+        // Keyed only when active so default full-traversal caches stay valid.
+        if victory_shader::emit::bvh_no_hit() {
+            bytes.extend_from_slice(b"VICTORY_BVH_NO_HIT=1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -99,8 +155,11 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// What tells one set of translations from another ([`build`]).
+/// The fingerprint for this host and the current translator.
 pub(crate) fn translation() -> [u8; 32] {
+    // The view heap's null slot differs by host GPU. Probe it before
+    // reading the host settings, so a cached shader has the right clamp.
+    crate::descriptor::host::probe_view_limit();
     build()
 }
 
@@ -119,11 +178,89 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+    // (The container's name as run logs give it: for the settings that name
+    // programs, and the wave policy and `VICTORY_WAVE_WHY` lines.)
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        victory_shader::emit::with_shader(&hash[..16], || {
+            victory_shader::emit::with_program(&hash[..16], || victory_shader::emit::translate(c))
+        })
+        .map_err(|e| e.to_string())
+    };
+    // A program the paired form's settings decide otherwise than by default has that in its key.
+    let build = match paired_key(container) {
+        None => translation(),
+        Some(paired) => {
+            let mut hash = blake3::Hasher::new();
+            hash.update(&translation());
+            hash.update(b"VICTORY_WAVE64_PAIRED per program");
+            hash.update(&[paired]);
+            *hash.finalize().as_bytes()
+        }
+    };
+    let shader = match CACHE.get() {
+        Some(cache) => cached(cache, &build, container, translate),
         None => translate(container),
+    }?;
+    // Its static samplers into the list every process makes them from.
+    #[cfg(windows)]
+    crate::pipeline::samplers::know(&shader.static_samplers);
+    Ok(shader)
+}
+
+/// The paired Wave64 form's default programs: the water's surface. The same list as
+/// `victory_shader::emit`'s `PAIRED_DEFAULT` (kept here so that this key's code is outside
+/// the translator's sources, whose every change re-translates the whole cache).
+// Keep the original cache baseline. The water SSR prepass must use the
+// same alternate key that f062174 used, even now that it is a built-in default.
+const PAIRED_CACHE_BASELINE: [&str; 3] = ["WaterPatch", "CullWaterPatches", "Classification_Water"];
+
+/// For the cache's key: the paired-form settings' decision for `container` where it differs
+/// from the historical cache baseline, `None` where it matches. Only wave64 compute programs on a host of 32-lane waves can take the form, so a
+/// change of `VICTORY_WAVE64_PAIRED` or `VICTORY_PAIRED_EXCLUDE` translates again only the
+/// programs it changes; the settings were in the key whole, so that every change of them (the
+/// F1 menu's water row included) translated all 25,000 shaders again. As the translator reads
+/// them (`emit::paired_wanted`, `paired_excluded`, `program_name`).
+fn paired_key(container: &[u8]) -> Option<u8> {
+    use victory_shader::{Container, FourCC, HwStage};
+    if victory_shader::emit::host_settings()[0] != 32 {
+        return None;
     }
+    let c = Container::parse(container).ok()?;
+    let dxil = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+    let native = victory_shader::native_programs(dxil.data)
+        .ok()?
+        .into_iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))?;
+    if native.stage != HwStage::Cs || !native.wave64 {
+        return None;
+    }
+    let parts: Vec<&[u8]> = c.parts.iter().map(|p| &p.data[..]).collect();
+    paired_decision(&parts, std::env::var("VICTORY_WAVE64_PAIRED").ok().as_deref(), std::env::var("VICTORY_PAIRED_EXCLUDE").ok().as_deref())
+}
+
+/// [`paired_key`] from the container's parts and the two settings' values.
+fn paired_decision(parts: &[&[u8]], paired: Option<&str>, exclude: Option<&str>) -> Option<u8> {
+    let named = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let name = parts.iter().find_map(|d| {
+        let at = [&b"CS_"[..], b"PS_", b"VS_", b"MS_"].iter().filter_map(|p| d.windows(3).position(|w| w == *p)).min()?;
+        let end = d[at..].iter().position(|&b| !named(b)).map_or(d.len(), |i| at + i);
+        std::str::from_utf8(&d[at..end]).ok()
+    });
+    let baseline = name.is_some_and(|n| PAIRED_CACHE_BASELINE.iter().any(|p| n.contains(p)));
+    let enabled = paired.is_none_or(|v| v != "0");
+    let wanted = match paired.map(str::trim) {
+        Some("all") | Some("1") => true,
+        Some(list) if !list.is_empty() && list != "0" => {
+            name.is_some_and(|n| list.split(',').map(str::trim).filter(|p| !p.is_empty()).any(|p| n.contains(p)))
+        }
+        _ => name.is_some_and(victory_shader::emit::uses_default_paired_wave64),
+    };
+    let excluded = exclude.is_some_and(|names| {
+        names.split(',').map(str::trim).filter(|n| !n.is_empty()).any(|n| parts.iter().any(|d| d.windows(n.len()).any(|w| w == n.as_bytes())))
+    });
+    let now = enabled && wanted && !excluded;
+    (now != baseline).then_some(u8::from(now))
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -387,6 +524,46 @@ mod tests {
     }
 
     #[test]
+    fn defrag_and_lds_modes_have_distinct_keys() {
+        const RESULT: &str = "VICTORY_TEST_SHADER_FINGERPRINT_FILE";
+        if let Some(path) = std::env::var_os(RESULT) {
+            // Every child starts with the same unprobed host settings.
+            std::fs::write(path, build()).unwrap();
+            return;
+        }
+
+        // Settings are cached for the lifetime of the process.
+        let key = |defrag: Option<&str>, lds: Option<&str>| -> [u8; 32] {
+            let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                "shader_cache::tests::defrag_and_lds_modes_have_distinct_keys",
+            ]);
+            child.env(RESULT, path.as_os_str());
+            for (name, value) in [("VICTORY_DEFRAG", defrag), ("VICTORY_LDS_FLAGS", lds)] {
+                match value {
+                    Some(v) => child.env(name, v),
+                    None => child.env_remove(name),
+                };
+            }
+            assert!(child.status().unwrap().success());
+            std::fs::read(path).unwrap().try_into().unwrap()
+        };
+
+        let on = key(None, None);
+        let modes = [
+            on,
+            key(Some("0"), None),
+            key(None, Some("0")),
+            key(Some("0"), Some("0")),
+        ];
+        assert_eq!(std::collections::HashSet::from(modes).len(), 4);
+        assert_eq!(key(Some("1"), Some("1")), on);
+        assert_eq!(key(Some(""), Some("00")), on);
+    }
+
+    #[test]
     fn translations_come_back_from_the_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
@@ -438,5 +615,84 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    /// Toggling `VICTORY_BVH_NO_HIT` or `VICTORY_BVH_BUILDER` separates the
+    /// shader cache key so no-hit translations never collide with full BVH
+    /// traversal translations.
+    #[test]
+    fn bvh_no_hit_changes_the_shader_cache_key() {
+        const CHILD: &str = "VICTORY_CACHE_BVH_NO_HIT_KEY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("\nbvh-cache-key={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let key = |no_hit: Option<&str>, builder: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "bvh_no_hit_changes_the_shader_cache_key",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove("VICTORY_BVH_NO_HIT")
+            .env_remove("VICTORY_BVH_BUILDER");
+            if let Some(v) = no_hit {
+                cmd.env("VICTORY_BVH_NO_HIT", v);
+            }
+            if let Some(v) = builder {
+                cmd.env("VICTORY_BVH_BUILDER", v);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.split_once("bvh-cache-key=").map(|(_, k)| k.to_owned()))
+                .expect("child printed its cache key")
+        };
+        let default_key = key(None, None);
+        let disabled = key(Some("0"), None);
+        let builder_on = key(None, Some("1"));
+        let builder_overrides_no_hit = key(Some("1"), Some("1"));
+        let opt_in_on = key(Some("1"), None);
+        let opt_in_builder_off = key(Some("1"), Some("0"));
+        assert_eq!(default_key, disabled, "default is off and matches VICTORY_BVH_NO_HIT=0");
+        assert_eq!(default_key, builder_on, "default shares key with VICTORY_BVH_BUILDER=1");
+        assert_eq!(
+            default_key, builder_overrides_no_hit,
+            "VICTORY_BVH_BUILDER=1 disables VICTORY_BVH_NO_HIT=1"
+        );
+        assert_eq!(opt_in_on, opt_in_builder_off, "opt-in no-hit shares one key");
+        assert_ne!(default_key, opt_in_on, "VICTORY_BVH_NO_HIT=1 must use a distinct key");
+    }
+}
+
+#[cfg(test)]
+mod paired_key_tests {
+    use super::paired_decision;
+
+    /// Unset or set to the default, nothing differs; a setting that takes a program, or
+    /// leaves out a water one, is keyed for that program only.
+    #[test]
+    fn only_programs_the_setting_changes_are_keyed() {
+        let water: &[u8] = b"..CS_GenerateWaterPatches_abc..";
+        let shade: &[u8] = b"..CS_IrradianceCache_Shade_823aad37..";
+        for d in [water, shade] {
+            assert_eq!(paired_decision(&[d], None, None), None);
+            assert_eq!(paired_decision(&[d], Some(""), Some("")), None);
+        }
+        let reflection: &[u8] = b"..CS_RayPrePass_Water_SSR_5f27049d..";
+        assert_eq!(paired_decision(&[reflection], None, None), Some(1));
+        assert_eq!(paired_decision(&[reflection], Some(""), None), Some(1));
+        assert_eq!(paired_decision(&[reflection], Some("RayPrePass_Water_SSR"), None), Some(1));
+        assert_eq!(paired_decision(&[reflection], Some("0"), None), None);
+        assert_eq!(paired_decision(&[shade], Some("all"), None), Some(1));
+        assert_eq!(paired_decision(&[water], Some("all"), None), None);
+        assert_eq!(paired_decision(&[shade], Some("WaterPatch,IrradianceCache"), None), Some(1));
+        assert_eq!(paired_decision(&[water], Some("IrradianceCache"), None), Some(0));
+        assert_eq!(paired_decision(&[water], Some("0"), None), Some(0));
+        assert_eq!(paired_decision(&[water], None, Some("WaterPatches")), Some(0));
+        assert_eq!(paired_decision(&[b"no name here"], Some("all"), None), Some(1));
     }
 }

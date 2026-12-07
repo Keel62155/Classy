@@ -138,7 +138,7 @@ std::arch::global_asm!(
     ".globl victory_safe_changed_at",
     ".globl victory_safe_changed_after",
     ".globl victory_safe_changed_failed",
-    // (From Yaekai/victory-scarlett-3070, after Belobug 15ab94e.) rcx title memory, rdx what was last seen there, r8 records of 32
+    // rcx title memory, rdx what was last seen there, r8 records of 32
     // bytes, r9 a bit per record (zeroed by the caller): each record of
     // title memory is read once; where it differs from the one last seen it
     // goes over that one, and then its bit is set. eax: whether all could

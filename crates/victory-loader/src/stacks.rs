@@ -101,8 +101,13 @@ pub(crate) fn other_threads() -> Vec<u32> {
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
+    dump_stacks_to(&mut std::io::stderr());
+}
+
+/// [`dump_stacks`] into `out` (the hang watch's own file: stderr may be what stands).
+pub fn dump_stacks_to(out: &mut dyn std::io::Write) {
     let ids = other_threads();
-    eprintln!("VIctory: stacks of {} threads", ids.len());
+    let _ = writeln!(out, "VIctory: stacks of {} threads", ids.len());
     for id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
@@ -116,13 +121,14 @@ pub fn dump_stacks() {
             continue;
         }
         let (frames, (priority, base, affinity)) = frames_of(thread);
-        eprintln!(
+        let _ = writeln!(
+            out,
             "  thread {id} \"{}\" start {} priority {priority} (base {base}) affinity {affinity:#x}",
             name_of(thread),
             locate(start_of(thread))
         );
         for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
+            let _ = writeln!(out, "    #{i:<2} {}", locate(pc as usize));
         }
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };

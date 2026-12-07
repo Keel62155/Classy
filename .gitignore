@@ -28,6 +28,9 @@
 # Executables, libraries, symbols
 *.exe
 *.dll
+*.log
+*.out
+validate_*.txt
 *.pdb
 *.lib
 *.sys
@@ -77,5 +80,23 @@
 Thumbs.db
 .DS_Store
 
-# Local format input
-bcpack-tables.bin
+# NVIDIA's own files (Get-NVIDIA-DLSS.cmd fetches them from NVIDIA; never part of this repository)
+/nvidia-sdk/
+# AMD's own files (Get-AMD-FSR.cmd fetches them from AMD; never part of this repository)
+/amd-sdk/
+# What the F1 menu saved
+/victory-settings.txt
+/victory-settings.*.txt
+/.claude/
+
+# BUILD.cmd output
+/dist/
+# The launcher's build output
+/launcher/src/Classy/bin/
+/launcher/src/Classy/obj/
+/trainer/*.zip
+
+# Not game data: the launcher's compiled shaders (built from the .hlsl beside them) and the
+# trainer dependencies' own files, kept as their projects ship them
+!/launcher/shaders/**/*.cso
+!/third_party/**

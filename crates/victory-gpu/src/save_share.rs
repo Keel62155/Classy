@@ -2,16 +2,17 @@
 //!
 //! A save is the title's data folder's `saves` (the game's save containers)
 //! and `storage` (its persistent local storage), under `<data>\<title id>`.
-//! Export writes them into one zip file in `save-exchange` under the title profile, to send as it is; another player puts that zip into their own
-//! `save-exchange` and picks it in the menu's list. An import is staged
+//! Export writes them into one zip file in `Saves` beside the game's
+//! executable, to send as it is; another player puts that zip into their own
+//! `Saves` and picks it in the menu's list. An import is staged
 //! (`import-pending` in the data folder) and put in place at the next start,
 //! before the title runs: the running game holds its saves and would write
 //! over an import with its next autosave. The save it replaces is zipped into
-//! `save-exchange` first ("backup before import ..."), so nothing is lost.
+//! `Saves` first ("backup before import ..."), so nothing is lost.
 //!
 //! A zip zipped again by hand (Windows' "Compress to ZIP file", with the
 //! export's folder around it) imports too, and so does a save folder put in
-//! `save-exchange` as it is (as the first test build exported them).
+//! `Saves` as it is (as the first test build exported them).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ pub const PARTS: [&str; 2] = ["saves", "storage"];
 const NEEDED: &str = "saves";
 /// Where an import waits for the next start, in `<data>\<title id>`.
 const PENDING: &str = "import-pending";
-/// Backups go here if the exchange directory cannot be written.
+/// Backups go here when the game folder cannot be written.
 const BACKUPS: &str = "save-backups";
 /// The game keeps its own settings (picture, controls, sound) in a save container of this name
 /// (`SettingsProfileSettings~<id>`): never exported nor imported, and the player's own is kept
@@ -72,7 +73,7 @@ pub fn data() -> Option<PathBuf> {
     env("VICTORY_SAVE_DATA")
 }
 
-/// `save-exchange` under the title profile (`VICTORY_SAVE_SHARE`, set by [`start`]).
+/// `Saves` beside the game's executable (`VICTORY_SAVE_SHARE`, set by [`start`]).
 pub fn share() -> Option<PathBuf> {
     env("VICTORY_SAVE_SHARE")
 }
@@ -468,10 +469,10 @@ pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBu
 }
 
 /// At start, before the title runs: the folders the menu uses (`data`,
-/// `<data>\<title id>`; `save-exchange` in `game`, the executable's folder), and a
+/// `<data>\<title id>`; `Saves` in `game`, the executable's folder), and a
 /// staged import put in place. A line for the console, if one was.
-pub fn start(data: &Path) -> Option<String> {
-    let share = data.join("save-exchange");
+pub fn start(data: &Path, game: &Path) -> Option<String> {
+    let share = game.join("Saves");
     // SAFETY: set once at start, before the title's and our threads read them.
     unsafe {
         std::env::set_var("VICTORY_SAVE_DATA", data);

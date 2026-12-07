@@ -78,6 +78,33 @@ impl Mode {
     pub fn render_size(self, output: [u32; 2]) -> [u32; 2] {
         output.map(|v| (v as f32 * self.scale()) as u32)
     }
+
+    /// The mode a start runs at with frame generation (`framegen`) on the Series S: there DLAA's
+    /// scene (1920x1080) makes the title refuse a 1080p target at the start (0x80000003 at
+    /// +0x2219650, rdx 0x882000 at r8 0x10000 alignment; NV#750), so it is quality, the title's
+    /// own 1280x720 scene. Without frame generation the mode stays as asked.
+    /// The Series X stops at the same check with DLAA's 4K scene (rdx 0x1fe0000, 2026-11-29, -Res
+    /// 4k with FSR 3 frame generation), so there too it is quality (2560x1440 for 4K).
+    /// `framegen`: on from the start (ready but off, VICTORY_FRAMEGEN_X=0, does not count).
+    pub fn on_console(self, _series_s: bool, framegen: bool) -> Self {
+        if framegen && self == Mode::Dlaa { Mode::Quality } else { self }
+    }
+
+    /// The mode whose scene for `output` is `size` (within a pixel), if one is.
+    pub fn of_size(size: [u32; 2], output: [u32; 2]) -> Option<Self> {
+        [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance]
+            .into_iter()
+            .find(|m| m.render_size(output).iter().zip(size).all(|(a, b)| a.abs_diff(b) <= 1))
+    }
+}
+
+/// The one render size DLSS answered for every mode, if it answered the same for all.
+/// A driver-side DLSS override (the NVIDIA App's) does that: on an RTX 3060 with the
+/// override at ultra performance, 640x360 for a 1920x1080 output, as optimal, minimum
+/// and maximum alike, so no other scene size is taken.
+pub fn one_size_for_all(sizes: &[(u32, Option<[u32; 2]>)]) -> Option<[u32; 2]> {
+    let first = sizes.first()?.1?;
+    (sizes.len() > 1 && sizes.iter().all(|s| s.1 == Some(first))).then_some(first)
 }
 
 /// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`).
@@ -117,6 +144,20 @@ pub const MODES: [u32; 6] = [
     abi::DLSS_MAX_PERFORMANCE,
     abi::DLSS_ULTRA_PERFORMANCE,
 ];
+
+/// The size used to rank an offered mode, respecting the driver's reported range.
+pub fn mode_offer(render: [u32; 2], [optimal, min, max]: [[u32; 2]; 3], use_range: bool) -> Option<[u32; 2]> {
+    if !use_range {
+        return Some(optimal);
+    }
+    if render[0] < min[0] || render[1] < min[1] || render[0] > max[0] || render[1] > max[1] {
+        return None;
+    }
+    if render[0] > optimal[0] || render[1] > optimal[1] {
+        return Some(max);
+    }
+    Some(optimal)
+}
 
 /// The DLSS mode for a title that renders `render` for an output of
 /// `output`: of the modes whose optimal render size (`optimal`, from the
@@ -357,6 +398,18 @@ mod tests {
         })
     }
 
+    /// With frame generation on the Series S, DLAA (the default of frame generation alone) is
+    /// quality, 1280x720 for its 1920x1080 output; nothing else changes.
+    #[test]
+    fn series_s_frame_generation_keeps_the_titles_scene() {
+        assert_eq!(Mode::Dlaa.on_console(true, true), Mode::Quality);
+        assert_eq!(Mode::Quality.on_console(true, true).render_size([1920, 1080]), [1280, 720]);
+        assert_eq!(Mode::Dlaa.on_console(true, false), Mode::Dlaa);
+        assert_eq!(Mode::Dlaa.on_console(false, true), Mode::Quality);
+        assert_eq!(Mode::Quality.on_console(false, true).render_size([3840, 2160]), [2560, 1440]);
+        assert_eq!(Mode::Performance.on_console(true, true), Mode::Performance);
+    }
+
     #[test]
     fn the_title_render_sizes_pick_their_mode() {
         let out = [2560, 1440];
@@ -383,6 +436,48 @@ mod tests {
         assert_eq!(pick_mode([2561, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([0, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([1280, 720], out, |_| None), None);
+    }
+
+    #[test]
+    fn a_scaled_scene_cannot_pick_dlaa_below_its_reported_minimum() {
+        let render = [960, 540];
+        let output = [1280, 720];
+        let sizes = |mode| {
+            let limits = match mode {
+                abi::DLSS_DLAA => [output, [1267, 713], output],
+                abi::DLSS_MAX_QUALITY => [[853, 480], [640, 360], output],
+                abi::DLSS_ULTRA_PERFORMANCE => [[427, 240]; 3],
+                _ => return None,
+            };
+            mode_offer(render, limits, true)
+        };
+        assert_eq!(pick_mode(render, output, sizes), Some(abi::DLSS_MAX_QUALITY));
+        assert_eq!(mode_offer(output, [output, [1267, 713], output], true), Some(output));
+    }
+
+    #[test]
+    fn one_size_for_every_mode_is_told_with_its_mode() {
+        let out = [1920, 1080];
+        // A driver override: 640x360 for every mode, so a 960x540 scene fits none.
+        let fixed: Vec<(u32, Option<[u32; 2]>)> = MODES.iter().map(|&m| (m, Some([640, 360]))).collect();
+        assert_eq!(pick_mode([960, 540], out, |m| fixed.iter().find(|s| s.0 == m).and_then(|s| s.1)), None);
+        assert_eq!(one_size_for_all(&fixed), Some([640, 360]));
+        assert_eq!(Mode::of_size([640, 360], out), Some(Mode::UltraPerformance));
+        assert_eq!(pick_mode([640, 360], out, |m| fixed.iter().find(|s| s.0 == m).and_then(|s| s.1)), Some(MODES[0]));
+        // Sizes of their own, a missing answer or a single mode: not one size.
+        let s = |mode: u32| optimal_1440p(mode).map(|[w, h]| [w * 3 / 4, h * 3 / 4]);
+        let own: Vec<(u32, Option<[u32; 2]>)> = MODES.iter().map(|&m| (m, s(m))).collect();
+        assert_eq!(one_size_for_all(&own), None);
+        let mut gap = fixed.clone();
+        gap[2].1 = None;
+        assert_eq!(one_size_for_all(&gap), None);
+        assert_eq!(one_size_for_all(&fixed[..1]), None);
+        assert_eq!(one_size_for_all(&[]), None);
+        // Each mode's own scene is found again; a size of none is not.
+        for mode in [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance] {
+            assert_eq!(Mode::of_size(mode.render_size(out), out), Some(mode));
+        }
+        assert_eq!(Mode::of_size([1000, 600], out), None);
     }
 
     #[test]

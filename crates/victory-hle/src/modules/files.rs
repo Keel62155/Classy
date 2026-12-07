@@ -15,7 +15,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
@@ -85,7 +85,7 @@ pub fn mount_at(letter: char, root: &Path) {
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
 /// keeps its own). An empty root is the current directory, as it is to a
 /// path joined to it: it is the title's folder when the title is run by its
-/// file name alone (`victory run GTA6.exe`).
+/// file name alone (`victory run game.exe`).
 fn root_wide(root: &Path) -> Vec<u16> {
     let root = if root.as_os_str().is_empty() {
         Path::new(".")
@@ -149,6 +149,9 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),
     };
+    if let Some(private) = trainer_path(rest) {
+        return Some(private);
+    }
     let &[letter, colon, ..] = rest else {
         return None;
     };
@@ -181,6 +184,45 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     }));
     out.push(0);
     Some(out)
+}
+
+/// Places Z-ROX's configuration, diagnostic log and mod storage in the
+/// launcher profile. These are the paths the trainer builds from the title's
+/// original executable path. All other title paths use normal resolution.
+fn trainer_path(path: &[u16]) -> Option<Vec<u16>> {
+    static ROOTS: std::sync::OnceLock<Option<(Vec<u16>, Vec<u16>)>> = std::sync::OnceLock::new();
+    let (title, profile) = ROOTS.get_or_init(|| {
+        let title = PathBuf::from(std::env::var_os("CLASSY_ZROX_GAME_DIR")?);
+        let profile = PathBuf::from(std::env::var_os("CLASSY_ZROX_PROFILE")?);
+        (title.is_absolute() && profile.is_absolute()).then(|| (root_wide(&title), root_wide(&profile)))
+    }).as_ref()?;
+    trainer_path_in(path, title, profile)
+}
+
+fn trainer_path_in(path: &[u16], title: &[u16], profile: &[u16]) -> Option<Vec<u16>> {
+    let tail = path.strip_prefix(title)?;
+    if !title.last().is_some_and(|c| SEPARATORS.contains(c))
+        && !tail.first().is_some_and(|c| SEPARATORS.contains(c))
+    {
+        return None;
+    }
+    let dot = u16::from(b'.');
+    let mut parts = tail.split(|c| SEPARATORS.contains(c)).filter(|p| !p.is_empty());
+    let first = parts.next()?;
+    let name = String::from_utf16_lossy(first);
+    if name.eq_ignore_ascii_case("mods") {
+        // Do not let a redirected path walk out of the profile.
+        if parts.any(|p| p == [dot, dot] || p.contains(&u16::from(b':'))) {
+            return None;
+        }
+    } else if !(name.eq_ignore_ascii_case("zrox.toml") || name.eq_ignore_ascii_case("zrox.log"))
+        || parts.next().is_some()
+    {
+        return None;
+    }
+    let mut rewritten = verbatim(profile, tail);
+    rewritten.push(0);
+    Some(rewritten)
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else
@@ -766,6 +808,29 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trainer_paths_stay_in_the_selected_profile() {
+        let wide = |path: &str| path.encode_utf16().collect::<Vec<_>>();
+        let title = wide(r"C:\Game");
+        let private = wide(r"D:\Profile\Z-ROX");
+        for (source, dest) in [
+            (r"C:\Game\ZROX.LOG", r"\\?\D:\Profile\Z-ROX\ZROX.LOG"),
+            (r"C:\Game\mods", r"\\?\D:\Profile\Z-ROX\mods"),
+            (r"C:\Game\mods\trainer\store.txt", r"\\?\D:\Profile\Z-ROX\mods\trainer\store.txt"),
+        ] {
+            let mut want = wide(dest);
+            want.push(0);
+            assert_eq!(super::trainer_path_in(&wide(source), &title, &private), Some(want));
+        }
+        for source in [
+            r"C:\Game\data\file.rpf",
+            r"C:\Game\mods\..\game.exe",
+            r"C:\Game\zrox.log\another",
+            r"C:\Game-Other\zrox.log",
+        ] {
+            assert_eq!(super::trainer_path_in(&wide(source), &title, &private), None);
+        }
+    }
     use super::*;
 
     fn w(s: &str) -> Vec<u16> {

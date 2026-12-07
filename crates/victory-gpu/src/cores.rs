@@ -1,17 +1,11 @@
 //! Which processors our own threads run on, where a processor has two kinds
-//! of cores. `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
+//! of cores, and the whole process where it has two sizes of last-level cache
+//! (`VICTORY_CACHE_CORES`). `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
-//! Where our threads go beside the title's pinned ones (`title_affinity`,
-//! `VICTORY_PLACE_APART`, `VICTORY_PLACE_LANE`): ported from
-//! Biskwit/VIctory-reloaded (`crates/victory-gpu/src/cores.rs`, c214714,
-//! GPL-3.0-or-later).
-
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
 
 /// The system's processor sets of group 0: each one's id, its efficiency
-/// class (higher is faster) and its logical processor's number.
-fn cpu_sets() -> Vec<(u32, u8, u8)> {
+/// class (higher is faster), its logical processor and its physical core index.
+fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -31,7 +25,7 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass, set.LogicalProcessorIndex));
+            sets.push((set.Id, set.EfficiencyClass, set.LogicalProcessorIndex, set.CoreIndex));
         }
         at += info.Size as usize;
     }
@@ -39,161 +33,250 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
 }
 
 /// The sets of the fastest class, if there are slower ones too.
-fn fast_of(sets: &[(u32, u8, u8)]) -> Vec<u32> {
+fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
     let fast: Vec<u32> = sets.iter().filter(|c| c.1 == best).map(|c| c.0).collect();
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
-/// Of the sets of the logical processors the title asked none of its threads
-/// to run on (`asked`, a bit each): the fast ones (`Some(true)`), the slow
-/// ones (`Some(false)`) or all. Empty if the title asked for nothing yet.
-fn left_of(sets: &[(u32, u8, u8)], asked: u64, fast: Option<bool>) -> Vec<u32> {
-    if asked == 0 {
-        return Vec::new();
-    }
-    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
-    sets.iter()
-        .filter(|c| (c.2 >= 64 || asked >> c.2 & 1 == 0) && fast.is_none_or(|f| (c.1 == best) == f))
-        .map(|c| c.0)
-        .collect()
-}
-
-/// The logical processors of group 0 the title's threads were asked to run
-/// on, all of its asks together ([`title_affinity`]).
-static TITLE_ASKED: AtomicU64 = AtomicU64::new(0);
-
-/// The title asked the system to run one of its threads on the logical
-/// processors `mask` of group `group` (`victory-hle`'s
-/// `SetThreadGroupAffinity`). It does so as on the console: its busiest
-/// workers on the first eight, the rest on the six after them; on an
-/// i9-12900K those are the first seven fast cores with both threads of each.
-pub fn title_affinity(mask: usize, group: u16) {
-    if group != 0 {
-        return;
-    }
-    // Each mask once in the log, with how often it was asked so far.
-    static SEEN: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
-    {
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        match seen.iter_mut().find(|s| s.0 == mask as u64) {
-            Some(s) => s.1 += 1,
-            None => {
-                seen.push((mask as u64, 1));
-                tracing::info!(mask = format_args!("{mask:#x}"), "the title pins a thread to these processors, the first time");
+/// Group 0's last-level caches: the logical processors under each (a mask)
+/// and its bytes.
+fn last_level_caches() -> Vec<(usize, u32)> {
+    use windows_sys::Win32::System::SystemInformation::{
+        CACHE_RELATIONSHIP, GetLogicalProcessorInformationEx, RelationCache, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut bytes) };
+    let (start, bytes) = (buffer.as_ptr().cast::<u8>(), bytes as usize);
+    // A record is shorter than its type (a union of the kinds): its fields are read one by one.
+    let body = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+    let mut caches: Vec<(u8, usize, u32)> = Vec::new();
+    let mut at = 0usize;
+    while ok != 0 && at + body <= bytes {
+        // SAFETY: a record's relationship and size, inside the buffer.
+        let (relationship, size) = unsafe { (start.add(at).cast::<i32>().read_unaligned(), start.add(at + 4).cast::<u32>().read_unaligned() as usize) };
+        if size == 0 || at + size > bytes {
+            break;
+        }
+        if relationship == RelationCache && size >= body + size_of::<CACHE_RELATIONSHIP>() {
+            // SAFETY: a cache's record, whole inside the buffer; its first mask.
+            let (cache, mask) = unsafe {
+                let cache = start.add(at + body).cast::<CACHE_RELATIONSHIP>().read_unaligned();
+                (cache, cache.Anonymous.GroupMask)
+            };
+            if mask.Group == 0 {
+                caches.push((cache.Level, mask.Mask, cache.CacheSize));
             }
         }
+        at += size;
     }
-    // A mask of every processor pins nothing.
-    let all = sets().0.iter().filter(|c| c.2 < 64).fold(0u64, |all, c| all | 1 << c.2);
-    if mask as u64 & all == all {
-        return;
-    }
-    let was = TITLE_ASKED.fetch_or(mask as u64, Relaxed);
-    // Our threads that are kept off them move with what it asks.
-    if was | mask as u64 != was && (apart() || lane_apart()) {
-        place_again();
-    }
+    let last = caches.iter().map(|c| c.0).max().unwrap_or(0);
+    caches.into_iter().filter(|c| c.0 == last).map(|c| (c.1, c.2)).collect()
 }
 
-/// The switches of where our threads run, each read from its variable (on
-/// unless `0`) or changed while the title runs (`crate::ab`).
-const SWITCHES: [&str; 2] = ["VICTORY_PLACE_APART", "VICTORY_PLACE_LANE"];
-
-/// Each of [`SWITCHES`] as changed while the title runs: 0 as its variable
-/// says, 1 on, 2 off.
-static CHANGED: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
-
-/// Whether switch `i` of [`SWITCHES`] is on.
-fn switched(i: usize) -> bool {
-    match CHANGED[i].load(Relaxed) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
-    // Named in `VICTORY_AB`: off until its first phase on.
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick(SWITCHES[i]) {
-        return on;
-    }
-    static ON: [OnceLock<bool>; 2] = [const { OnceLock::new() }; 2];
-    *ON[i].get_or_init(|| std::env::var_os(SWITCHES[i]).is_none_or(|v| v != "0"))
+/// The sets (id, logical processor) under the largest last-level cache, if
+/// others have a smaller one: the half with 3D V-Cache of a processor that has it on one only.
+fn big_cache_of(sets: &[(u32, u8)], caches: &[(usize, u32)]) -> Vec<u32> {
+    let most = caches.iter().map(|c| c.1).max().unwrap_or(0);
+    let under = caches.iter().filter(|c| c.1 == most).fold(0usize, |all, c| all | c.0);
+    let big: Vec<u32> = sets.iter().filter(|s| u32::from(s.1) < usize::BITS && under >> s.1 & 1 != 0).map(|s| s.0).collect();
+    if big.len() == sets.len() { Vec::new() } else { big }
 }
 
-/// Whether the threads that translate lists run on the slow cores the
-/// title leaves (on by default; `VICTORY_PLACE_APART=0`: where they were).
-///
-/// Why: the title's threads run where it asks, as on the console. On an
-/// i9-12900K its eight busy workers are on logical processors 0-7 (four
-/// fast cores with both their threads), its main thread and ten others on
-/// 8-12, one on 13. Ours were on the fast cores too, and the slow ones
-/// stood idle. The eight threads that translate lists are the most work of
-/// ours, and nothing waits for one of them alone.
-///
-/// Not all of ours: kept off every processor the title asks for (the line's
-/// thread on 14-15, every other one on the slow cores), the frame was 5 ms
-/// longer (split-pl3-apart). The helpers the line's thread and the sender
-/// wait for (the heaps' records, refreshes spread over threads) were
-/// slower there.
-fn apart() -> bool {
-    switched(0)
-}
-
-/// Whether the thread that prepares submissions runs on the fast cores the
-/// title leaves (on by default; `VICTORY_PLACE_LANE=0`: on all fast ones):
-/// 14-15 on an i9-12900K, where nothing of the title's runs.
-fn lane_apart() -> bool {
-    switched(1)
-}
-
-/// One of [`SWITCHES`] is `on` from now on (diagnostics, `crate::ab`): every
-/// thread of ours is placed again, and what each kind of ours ran since the
-/// last change is logged.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn placing(switch: &str, on: bool) {
-    let Some(i) = SWITCHES.iter().position(|s| *s == switch) else {
-        return;
-    };
-    CHANGED[i].store(if on { 1 } else { 2 }, Relaxed);
-    ran_line();
-    place_again();
-}
-
-/// Diagnostics: the processor time of our threads that asked, by the name
-/// they asked with, per second since the last line.
-#[cfg(feature = "diagnostics")]
-fn ran_line() {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::GetThreadTimes;
-    static LAST: Mutex<Option<(std::time::Instant, std::collections::HashMap<usize, u64>)>> = Mutex::new(None);
-    let ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut now = std::collections::HashMap::new();
-    for (handle, _, _) in ours.iter() {
-        // SAFETY: zeroed FILETIMEs are valid; a thread of ours, opened with
-        // the right to ask.
-        let mut t: [FILETIME; 4] = unsafe { std::mem::zeroed() };
-        let [a, b, c, d] = &mut t;
-        unsafe { GetThreadTimes(*handle as *mut std::ffi::c_void, a, b, c, d) };
-        let of = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
-        now.insert(*handle, of(&t[2]) + of(&t[3]));
+/// The ids of `sets` (id, class, logical processor, core index) under the largest of `caches` (mask, bytes) and the others,
+/// where all cores are of one class and that part has 16 or more and no fewer than the rest (3D V-Cache).
+fn split(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Vec<u32>, Vec<u32>)> {
+    let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+    if !fast_of(&classes).is_empty() {
+        return None;
     }
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    // (Two switches changed at once: one line.)
-    if last.as_ref().is_some_and(|(since, _)| since.elapsed() < std::time::Duration::from_secs(1)) {
-        return;
-    }
-    if let Some((since, before)) = last.as_ref() {
-        let seconds = since.elapsed().as_secs_f64().max(1e-3);
-        let mut by: std::collections::BTreeMap<&str, (f64, u32)> = std::collections::BTreeMap::new();
-        for (handle, _, what) in ours.iter() {
-            let ran = now[handle].saturating_sub(before.get(handle).copied().unwrap_or(now[handle]));
-            let e = by.entry(what.as_str()).or_default();
-            *e = (e.0 + ran as f64 / 1e4 / seconds, e.1 + 1);
+    let places: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.2)).collect();
+    let big = big_cache_of(&places, caches);
+    let rest: Vec<u32> = places.iter().map(|p| p.0).filter(|id| !big.contains(id)).collect();
+    (big.len() >= 16 && big.len() >= rest.len()).then_some((big, rest))
+}
+
+/// How the submitting thread is placed on a dual-CCD V-Cache processor
+/// (`VICTORY_SUBMIT_CORE`: `1` (default) = own dedicated physical core on the V-Cache half,
+/// `0` = share all V-Cache cores, `ccd1` = dedicated physical core on the frequency half).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SubmitCore {
+    Off,
+    VcacheCore,
+    OtherCore,
+}
+
+fn submit_core_mode() -> SubmitCore {
+    static MODE: std::sync::OnceLock<SubmitCore> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_SUBMIT_CORE").ok().as_deref().map(str::trim) {
+        Some("0") => SubmitCore::Off,
+        Some("ccd1") | Some("other") => SubmitCore::OtherCore,
+        _ => SubmitCore::VcacheCore,
+    })
+}
+
+/// Splits one dedicated physical core (its primary logical processor's CPU set id)
+/// out of `group` (removing both SMT siblings of that physical core from the remainder).
+fn carve_core(sets: &[(u32, u8, u8, u8)], group: &[u32]) -> Option<(u32, Vec<u32>)> {
+    let &(primary_id, _, _, core_idx) = sets.iter().find(|s| group.contains(&s.0))?;
+    let others: Vec<u32> = sets
+        .iter()
+        .filter(|s| group.contains(&s.0) && s.3 != core_idx)
+        .map(|s| s.0)
+        .collect();
+    (!others.is_empty()).then_some((primary_id, others))
+}
+
+/// This PC's [`split`].
+fn halves() -> Option<&'static (Vec<u32>, Vec<u32>)> {
+    static HALVES: std::sync::OnceLock<Option<(Vec<u32>, Vec<u32>)>> = std::sync::OnceLock::new();
+    HALVES.get_or_init(|| split(&cpu_sets(), &last_level_caches())).as_ref()
+}
+
+/// Whether [`place_process`] put the process on one half.
+static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Reserved CPU set id for `victory-submit` when [`submit_core_mode`] carves a dedicated core.
+static SUBMIT_SET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Default CPU sets actually given to the process (for tests).
+static PROCESS_SETS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+
+/// The whole process, the title's threads too, on the part with the larger cache ([`halves`]),
+/// unless `VICTORY_CACHE_CORES=0` or the process was started with an affinity mask.
+pub(crate) fn place_process() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some((big, rest)) = halves() else {
+            tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
+            return;
+        };
+        let sets = cpu_sets();
+        let mode = submit_core_mode();
+        let (proc_sets, carved) = match mode {
+            SubmitCore::VcacheCore => match carve_core(&sets, big) {
+                Some((id, others)) => (others, Some(id)),
+                None => (big.clone(), None),
+            },
+            SubmitCore::OtherCore => (big.clone(), carve_core(&sets, rest).map(|(id, _)| id)),
+            SubmitCore::Off => (big.clone(), None),
+        };
+        let lps = sets.iter().filter(|s| proc_sets.contains(&s.0)).fold(0usize, |m, s| m | 1 << s.2);
+        let every = sets.iter().fold(0usize, |m, s| m | 1 << s.2);
+        let on = format!("{lps:#x}");
+        if std::env::var_os("VICTORY_CACHE_CORES").is_some_and(|v| v == "0") {
+            tracing::info!(on, "VICTORY_CACHE_CORES=0: the process is not put on the logical processors under the larger cache");
+            return;
         }
-        let text: Vec<String> = by.iter().map(|(what, (ms, n))| format!("{what} x{n} {ms:.0}")).collect();
-        tracing::info!("our threads' processor time, ms a second, over {seconds:.1} s: {}", text.join(", "));
+        let (mut ours, mut all) = (0usize, 0usize);
+        // SAFETY: this process's own masks.
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut all) } != 0 && ours & every != every {
+            tracing::warn!(on, mask = %format!("{ours:#x}"), "the process was started with an affinity mask: it is not placed");
+            return;
+        }
+        // SAFETY: our own process and a list of the system's own set ids.
+        if unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), proc_sets.as_ptr(), proc_sets.len() as u32) } == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "the process could not be put on the larger cache's processors");
+            return;
+        }
+        let _ = PROCESS_SETS.set(proc_sets);
+        if let Some(id) = carved {
+            SUBMIT_SET.store(id, std::sync::atomic::Ordering::Release);
+        }
+        PLACED.store(true, std::sync::atomic::Ordering::Release);
+        tracing::info!(
+            on,
+            others = rest.len(),
+            submit_core = ?mode,
+            submit_set = carved.unwrap_or(0),
+            "the process runs on the logical processors under the larger cache, pipeline makers, DirectStorage and the runtime's background compiles on the others (VICTORY_CACHE_CORES=0: not)"
+        );
+        let watch = std::thread::Builder::new().name("victory-cores".to_owned()).spawn(|| {
+            keep_off_the_frames_cores("victory-cores");
+            loop {
+                keep_runtime_compiles_off_the_frames_cores();
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+        if let Err(error) = watch {
+            tracing::warn!(%error, "the runtime's background compiles stay on the frames' cores");
+        }
+    });
+}
+
+/// The runtime's "D3D Background Thread"s (shaders compiled again, for minutes after pipelines are
+/// made or loaded) on the other half too: as threads of the process they take its default sets.
+fn keep_runtime_compiles_off_the_frames_cores() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetThreadDescription, OpenThread, SetThreadSelectedCpuSets, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SET_LIMITED_INFORMATION,
+    };
+    static MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some((_, rest)) = placed() else { return };
+    let mut moved = 0;
+    // SAFETY: a snapshot of our own, walked with a sized entry; handles opened here are closed, names freed as asked.
+    unsafe {
+        let own = GetCurrentProcessId();
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            let thread = if entry.th32OwnerProcessID == own {
+                OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, entry.th32ThreadID)
+            } else {
+                std::ptr::null_mut()
+            };
+            if !thread.is_null() {
+                let mut name = std::ptr::null_mut();
+                if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
+                    let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+                    let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+                    LocalFree(name.cast());
+                    if text.starts_with("D3D") && text.to_lowercase().contains("background") {
+                        moved += usize::from(SetThreadSelectedCpuSets(thread, rest.as_ptr(), rest.len() as u32) != 0);
+                    }
+                }
+                CloseHandle(thread);
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
     }
-    *last = Some((std::time::Instant::now(), now));
+    if moved > MOVED.swap(moved, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(threads = moved, "the runtime's background compiles run on the half the frames' are not on");
+    }
+}
+
+/// The half the process was put on and the other one; `None` where it was not put on one.
+fn placed() -> Option<&'static (Vec<u32>, Vec<u32>)> {
+    halves().filter(|_| PLACED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Asks the system to run the calling thread, one below the frame's in priority (a pipeline maker, DirectStorage's), on
+/// the half the process was not put on ([`place_process`]); nothing where it was not. Parking goes before it.
+pub(crate) fn keep_off_the_frames_cores(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    let Some((_, rest)) = placed() else { return };
+    // SAFETY: our own thread and a list of the system's own set ids.
+    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
+    }
+}
+
+/// The logical processors [`keep_off_the_frames_cores`] puts a thread on: the other half where
+/// the process was placed, else all of them.
+pub(crate) fn off_the_frames_cores() -> usize {
+    placed().map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()), |h| h.1.len())
 }
 
 /// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
@@ -202,15 +285,42 @@ fn ran_line() {
 /// made): more threads by then than the fast cores run at a time, while the
 /// slow ones stood idle.
 fn stage() -> u32 {
-    static STAGE: OnceLock<u32> = OnceLock::new();
+    static STAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *STAGE.get_or_init(|| std::env::var("VICTORY_FAST_CORES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+}
+
+/// Places the single submitting thread (`victory-submit`): on a dual-CCD V-Cache processor
+/// with [`SubmitCore::VcacheCore`] / [`SubmitCore::OtherCore`], gives it its own dedicated
+/// physical core (no SMT sibling contention) and `THREAD_PRIORITY_HIGHEST` (unless
+/// `VICTORY_SUBMIT_PRIORITY` overrides it).
+pub(crate) fn keep_submit_core(what: &str) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
+        THREAD_PRIORITY_HIGHEST,
+    };
+    keep_on_fast_cores(what);
+    let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
+        Some(p) => p.clamp(-2, 2),
+        None => if PLACED.load(std::sync::atomic::Ordering::Acquire) { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL },
+    };
+    // SAFETY: our own thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), prio) };
+    let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
+    if id != 0 {
+        let ids = [id];
+        // SAFETY: our own thread and a valid system CPU set id.
+        if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } != 0 {
+            tracing::info!(what, set = id, priority = prio, "submitting thread placed on dedicated core (VICTORY_SUBMIT_CORE)");
+        } else {
+            tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not pin submitting thread to dedicated core");
+        }
+    }
 }
 
 /// Asks the system to run the calling thread, which a frame waits for, on
 /// the fast cores only, where the processor has two kinds. That fork's submit
-/// thread was found on a slow one in 1,529 looks of 24,021. (A selection of
-/// processors is a preference the scheduler keeps unless nothing of it is
-/// free.) The title's threads are not asked for.
+/// thread was found on a slow one in 1,529 looks of 24,021. (A selection holds
+/// unless its processors are parked.) The title's threads are not asked for.
 pub(crate) fn keep_on_fast_cores(what: &str) {
     ask(what, 1);
 }
@@ -227,97 +337,95 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
-/// The sets, and the fast ones among them.
-fn sets() -> &'static (Vec<(u32, u8, u8)>, Vec<u32>) {
-    static SETS: OnceLock<(Vec<(u32, u8, u8)>, Vec<u32>)> = OnceLock::new();
-    SETS.get_or_init(|| {
-        let sets = cpu_sets();
-        let fast = fast_of(&sets);
-        (sets, fast)
+/// The priority our own threads that a frame waits for, and those they share
+/// their work with, run at (`VICTORY_HELPER_PRIORITY=<n>`, a thread priority
+/// from -2 to 2; not given: as made, normal, the submitting thread above
+/// normal). A frame's timeline in the first gameplay area (run timeline,
+/// 2026-11-26) had such threads woken and not running yet for 4-11 ms of its
+/// chain: the listing threads up to 5.4 ms at a time, while the title's own
+/// workers held every processor.
+fn helper_priority() -> Option<i32> {
+    static PRIORITY: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        std::env::var("VICTORY_HELPER_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).map(|p| p.clamp(-2, 2))
     })
 }
 
-/// Where a thread that asked as `what` at stage `from` is to run, and what
-/// that is called; `None`: wherever the system likes.
-fn chosen(what: &str, from: u32) -> Option<(Vec<u32>, &'static str)> {
-    let (sets, fast) = sets();
-    let asked = TITLE_ASKED.load(Relaxed);
-    let kept = match what {
-        "victory-list" if apart() => Some((false, "the slow cores the title leaves (VICTORY_PLACE_APART)")),
-        "victory-submit" if lane_apart() => Some((true, "the fast cores the title leaves (VICTORY_PLACE_LANE)")),
-        _ => None,
-    };
-    if let Some((fast_ones, kind)) = kept
-        && asked != 0
-    {
-        let left = left_of(sets, asked, Some(fast_ones));
-        if !left.is_empty() {
-            return Some((left, kind));
-        }
-        // The title leaves none of that kind: where it would have been.
-        static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
-        SAID[usize::from(fast_ones)].call_once(|| {
-            let cores = if fast_ones { "fast" } else { "slow" };
-            tracing::info!(what, title = format_args!("{asked:#x}"), "the title leaves no {cores} cores: the thread stays where it was ({kind})");
-        });
-    }
-    (stage() >= from && !fast.is_empty()).then(|| (fast.clone(), "the fast cores (VICTORY_FAST_CORES=0: not)"))
-}
-
-/// Our threads that asked: a handle each, the stage and the name they asked
-/// with.
-static OURS: Mutex<Vec<(usize, u32, String)>> = Mutex::new(Vec::new());
-
 fn ask(what: &str, from: u32) {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThreadId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
-    };
-    // SAFETY: this thread of our own process; the handle is kept for good
-    // (our threads that ask live as long as the process).
-    let handle = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
-    if handle.is_null() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
+    if let Some(priority) = helper_priority() {
+        // SAFETY: this thread's own priority.
+        let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+        tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");
+    }
+    if stage() < from {
         return;
     }
-    let mut ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
-    ours.push((handle as usize, from, what.to_string()));
-    // (Under the lock: a placing again does not come between. Nothing to
-    // choose: as before, nothing asked.)
-    if let Some((sets, kind)) = chosen(what, from) {
-        select(handle as usize, what, &sets, kind, true);
+    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
+    let (fast, of) = FAST.get_or_init(|| {
+        let sets = cpu_sets();
+        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+        (fast_of(&classes), sets.len())
+    });
+    // All alike (or nothing known): nothing to ask for.
+    if fast.is_empty() {
+        return;
+    }
+    // SAFETY: our own thread and a list of the system's own set ids.
+    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
+    if ok == 0 {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
+    } else {
+        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
     }
 }
 
-/// Asks for `sets` (none: the system's choice) for the thread `handle`.
-fn select(handle: usize, what: &str, sets: &[u32], kind: &str, say: bool) {
-    use windows_sys::Win32::System::Threading::SetThreadSelectedCpuSets;
-    let (ids, count) = if sets.is_empty() { (std::ptr::null(), 0) } else { (sets.as_ptr(), sets.len() as u32) };
-    // SAFETY: a thread of ours, opened for this; a list of the system's own
-    // set ids, or none.
-    let ok = unsafe { SetThreadSelectedCpuSets(handle as *mut std::ffi::c_void, ids, count) };
-    if ok == 0 && say {
-        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on {kind}");
-    } else if ok != 0 && say {
-        let title = TITLE_ASKED.load(Relaxed);
-        tracing::info!(what, sets = sets.len(), of = self::sets().0.len(), title = format_args!("{title:#x}"), "the thread is kept on {kind}");
-    }
+/// Whether the threads the submitting thread waits for run at its priority
+/// (`VICTORY_HELPER_PRIORITY`, on unless `0`; `VICTORY_AB` can flip it while
+/// the title runs): above normal, ahead of the title's threads and of the
+/// threads that translate lists. They are the threads that spread its work
+/// (`shadow::wide`, the pools of `land`), the one that makes the heaps'
+/// records and the one that passes over the heap's views beside the lists.
+///
+/// On a processor with six cores (i5-12400F, 12 threads) the title's threads
+/// and eight translating lists kept every core busy, and the submitting
+/// thread (above normal since `queue::behind`) stood waiting for helpers at
+/// normal priority that were not running. Measured with `VICTORY_AB` in one
+/// run (run10, Series S at 540p, medians of 5-second windows in the world,
+/// off / on): 8.6 / 9.6 fps, refreshes 23.1 / 17.6 ms a frame, waiting for
+/// the heaps' records 6.2 / 2.5 ms, the card idle behind the submitting
+/// thread 24.7 / 13.2 ms. Lowering the translating threads below normal as
+/// well made each list call about 5 % slower, with no clear gain of its own.
+fn helpers_raised() -> bool {
+    crate::toggled!("VICTORY_HELPER_PRIORITY")
 }
 
-/// Every thread of ours that asked is placed again, as [`chosen`] says now.
-fn place_again() {
-    let ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
-    for (handle, from, what) in ours.iter() {
-        match chosen(what, *from) {
-            Some((sets, kind)) => select(*handle, what, &sets, kind, false),
-            None => select(*handle, what, &[], "the processors the system chooses", false),
+/// A helper's priority ([`helpers_raised`]). [`Self::keep`] is called before
+/// each piece of work; it asks the system only when the switch has changed.
+pub(crate) struct Priority {
+    applied: Option<bool>,
+}
+
+impl Priority {
+    pub(crate) fn new() -> Self {
+        let mut priority = Self { applied: None };
+        priority.keep();
+        priority
+    }
+
+    pub(crate) fn keep(&mut self) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let on = helpers_raised();
+        if self.applied == Some(on) {
+            return;
         }
+        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        // SAFETY: our own thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+        self.applied = Some(on);
     }
-    tracing::info!(
-        threads = ours.len(),
-        apart = apart(),
-        lane = lane_apart(),
-        title = format_args!("{:#x}", TITLE_ASKED.load(Relaxed)),
-        "our threads are placed again (VICTORY_PLACE_*)"
-    );
 }
 
 #[cfg(test)]
@@ -326,23 +434,101 @@ mod tests {
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {
-        assert_eq!(fast_of(&[(256, 1, 0), (257, 1, 1), (258, 0, 2)]), [256, 257]);
-        assert!(fast_of(&[(256, 0, 0), (257, 0, 1)]).is_empty());
+        assert_eq!(fast_of(&[(256, 1), (257, 1), (258, 0)]), [256, 257]);
+        assert!(fast_of(&[(256, 0), (257, 0)]).is_empty());
         assert!(fast_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
     }
 
-    /// The title on the first two fast processors of three: of the rest,
-    /// the fast one, the slow one, or both.
     #[test]
-    fn what_the_title_leaves_is_found_by_kind() {
-        let four = [(256, 1, 0), (257, 1, 1), (258, 1, 2), (259, 0, 3)];
-        assert_eq!(left_of(&four, 0b0011, Some(true)), [258]);
-        assert_eq!(left_of(&four, 0b0011, Some(false)), [259]);
-        assert_eq!(left_of(&four, 0b0011, None), [258, 259]);
-        assert!(left_of(&four, 0, None).is_empty(), "the title asked for nothing yet");
-        assert!(left_of(&four, 0b1111, None).is_empty(), "it left nothing");
-        assert!(left_of(&four, 0b0111, Some(true)).is_empty(), "no fast one left");
+    fn the_cores_under_the_larger_cache_are_told_apart() {
+        let sets = [(256, 0), (257, 1), (258, 2), (259, 3)];
+        assert_eq!(big_cache_of(&sets, &[(0b0011, 96 << 20), (0b1100, 32 << 20)]), [256, 257]);
+        assert!(big_cache_of(&sets[..2], &[(0b01, 32 << 20), (0b10, 32 << 20)]).is_empty());
+        assert!(big_cache_of(&sets[..2], &[(0b11, 96 << 20)]).is_empty());
+        assert!(big_cache_of(&sets, &[]).is_empty());
+        assert!(big_cache_of(&[], &[(0b11, 96 << 20)]).is_empty());
+        // 16 of 32 like logical processors under the larger cache: two halves; 12 of 24, or 8 of 32: none.
+        let like = |n: u8| (0..n).map(|i| (256 + u32::from(i), 0u8, i, i / 2)).collect::<Vec<_>>();
+        let low = |n: u8| (1usize << n) - 1;
+        let two = |big: u8, all: u8| [(low(big), 96 << 20), (low(all) & !low(big), 32 << 20)];
+        assert_eq!(split(&like(32), &two(16, 32)).map(|h| (h.0.len(), h.1.len())), Some((16, 16)));
+        assert_eq!(split(&like(24), &two(12, 24)), None);
+        assert_eq!(split(&like(32), &two(8, 32)), None);
+        assert_eq!(split(&like(32), &[(low(32), 32 << 20)]), None);
+        let mut hybrid = like(32);
+        hybrid[31].1 = 1;
+        assert_eq!(split(&hybrid, &two(16, 32)), None);
+        let all32 = like(32);
+        let (big32, _) = split(&all32, &two(16, 32)).unwrap();
+        let (primary, others) = carve_core(&all32, &big32).unwrap();
+        assert_eq!(primary, 256);
+        assert_eq!(others.len(), 14);
+        assert!(!others.contains(&256) && !others.contains(&257));
+        // This PC's own, whatever it has: the part found is some of its sets, not all.
+        let sets: Vec<(u32, u8)> = cpu_sets().iter().map(|s| (s.0, s.2)).collect();
+        let big = big_cache_of(&sets, &last_level_caches());
+        assert!(big.len() < sets.len().max(1) && big.iter().all(|id| sets.iter().any(|s| s.0 == *id)));
+        println!("{} logical processors, {} under the larger cache, halves: {}", sets.len(), big.len(), halves().is_some());
+    }
+
+    /// With `VICTORY_TEST_PLACE=1`, for the cost tests after it in one process (`--include-ignored
+    /// --test-threads=1 --exact`, by name): the process placed as in a run of the title.
+    #[test]
+    #[ignore]
+    fn the_process_is_placed_for_later_tests() {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessDefaultCpuSets};
+        if std::env::var_os("VICTORY_TEST_PLACE").is_none_or(|v| v != "1") {
+            return;
+        }
+        place_process();
+        let (mut ids, mut count) = ([0u32; 256], 0u32);
+        // SAFETY: a query into a buffer of that many ids.
+        assert!(unsafe { GetProcessDefaultCpuSets(GetCurrentProcess(), ids.as_mut_ptr(), ids.len() as u32, &mut count) } != 0);
+        assert_eq!(ids[..count as usize], *PROCESS_SETS.get().map_or(&[][..], Vec::as_slice));
+        println!("placed on {count} of {} logical processors", cpu_sets().len());
+    }
+
+    /// Stand-ins for the title's threads beside the cost tests after this one: `VICTORY_TEST_LOAD=<n>` (none
+    /// without), each through 4 MB of its own; prints their passes a second and one more thread's time for 256.
+    #[test]
+    #[ignore]
+    fn the_tests_after_this_have_busy_threads_beside_them() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Threading::GetCurrentProcessorNumber;
+        static RAN_ON: AtomicUsize = AtomicUsize::new(0);
+        static PASSES: AtomicU64 = AtomicU64::new(0);
+        fn pass(words: &mut [u64], sum: &mut u64) {
+            for word in words {
+                *word = word.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(*sum);
+                *sum ^= *word >> 7;
+            }
+            std::hint::black_box(*sum);
+        }
+        let Some(threads) = std::env::var("VICTORY_TEST_LOAD").ok().and_then(|v| v.trim().parse::<usize>().ok()) else { return };
+        for t in 0..threads {
+            std::thread::spawn(move || {
+                let (mut words, mut sum) = (vec![t as u64; 4 << 17], 0u64);
+                loop {
+                    pass(&mut words, &mut sum);
+                    PASSES.fetch_add(1, Ordering::Relaxed);
+                    // SAFETY: a plain query.
+                    RAN_ON.fetch_or(1 << unsafe { GetCurrentProcessorNumber() }, Ordering::Relaxed);
+                }
+            });
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        let (began, before) = (Instant::now(), PASSES.load(Ordering::Relaxed));
+        std::thread::sleep(Duration::from_secs(1));
+        let rate = (PASSES.load(Ordering::Relaxed) - before) as f64 / began.elapsed().as_secs_f64();
+        let (mut words, mut sum, began) = (vec![1u64; 4 << 17], 0u64, Instant::now());
+        for _ in 0..256 {
+            pass(&mut words, &mut sum);
+        }
+        let one = began.elapsed().as_secs_f64() * 1e3;
+        let on = RAN_ON.load(Ordering::Relaxed);
+        println!("{threads} busy threads, on logical processors {on:#x}: {rate:.0} passes a second; one more thread: 256 passes in {one:.1} ms");
     }
 }
