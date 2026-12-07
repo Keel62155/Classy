@@ -1,8 +1,0 @@
-@echo off
-rem Builds Classy: Classy.exe, victory.exe and VIctoryTrainer, staged in dist\Classy and zipped to
-rem dist\Classy-<version>-win-x64.zip. Options: see scripts\build-classy.ps1 (e.g. BUILD.cmd -Jobs 2 -TrainerTests).
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\build-classy.ps1" %*
-set "CLASSY_BUILD_RESULT=%errorlevel%"
-echo.
-if not defined CLASSY_NO_PAUSE pause
-exit /b %CLASSY_BUILD_RESULT%

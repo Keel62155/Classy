@@ -150,9 +150,9 @@ internal sealed class ButtonGlass : GlassView
         IsButton = true;
     }
 
-    public void Invalidate() { Dirty = true; GlassEngine.For(b).Wake(); }
+    public void Invalidate() { Dirty = true; GlassEngine.Of(b)?.Wake(); }
     public void Hover(bool on) { hovered = on; if (!on) pressed = false; Invalidate(); }
-    public void Pressed(bool on) { pressed = on; GlassEngine.For(b).Wake(); }
+    public void Pressed(bool on) { pressed = on; GlassEngine.Of(b)?.Wake(); }
 
     double MaxScale() => 1 + 2 * K.MAX_GROW_PX / Math.Max(w, 1);
 
@@ -178,7 +178,7 @@ internal sealed class ButtonGlass : GlassView
         if (!b.IsEnabled) return;
         if (hovered) { growX.V += KICK_X; growY.V += KICK_Y; }
         settle = Math.Max(0, b.PulseHold);
-        GlassEngine.For(b).Light(this);
+        GlassEngine.Of(b)?.Light(this);
         Invalidate();
     }
 
@@ -252,7 +252,7 @@ internal sealed class ButtonGlass : GlassView
                 bool changed = sampled && now.Zip(next).Any(p => Math.Abs(p.First - p.Second) > 0.004);
                 colorFrom = now; colorTo = next;
                 colorT = changed ? 0 : 1;
-                if (changed) GlassEngine.For(b).Wake();
+                if (changed) GlassEngine.Of(b)?.Wake();
             }
             sampled = true;
         }

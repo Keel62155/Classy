@@ -242,6 +242,11 @@ public partial class MainWindow
         var fsrRow = new U.SettingRow(Str.Tr("fsr_title"), Str.Tr(host.FsrPresent ? "fsr_ok" : "fsr_no"), false, fsr);
         if (host.FsrPresent) fsrRow.Hint.Foreground = U.Hex("#00D492", 0.9);
         U.Add(srows, fsrRow);
+        var dlss = new GlassButton { Size = GlassSize.Md, Content = Str.Tr("dlss_btn"), Name = "DlssButton" };
+        dlss.Click += (_, _) => host.GetDlss();
+        var dlssRow = new U.SettingRow(Str.Tr("dlss_title"), Str.Tr(host.DlssPresent ? "dlss_ok" : "dlss_no"), false, dlss);
+        if (host.DlssPresent) dlssRow.Hint.Foreground = U.Hex("#00D492", 0.9);
+        U.Add(srows, dlssRow);
         Add(sc);
 
         foreach (var g in new[] { "Performance", "GPU profile and memory compares", "Memory management", "Advanced settings" }) Add(Group(g));

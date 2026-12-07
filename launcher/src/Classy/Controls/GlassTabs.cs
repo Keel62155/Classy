@@ -174,7 +174,7 @@ internal sealed class TabsLens : GlassView, ILayerPainter
 
     public TabsLens(GlassTabs tabs, GlassSurface s) : base(tabs, s) { t = tabs; }
 
-    GlassEngine E => GlassEngine.For(t);
+    GlassEngine? E => GlassEngine.Of(t);
 
     void Place(Box b)
     {
@@ -230,7 +230,7 @@ internal sealed class TabsLens : GlassView, ILayerPainter
         target = next;
         t.Moving = true;
         t.Paint();
-        E.Wake();
+        E?.Wake();
     }
 
     (double x, double y, double w, double h)[] Options() => t.Items.Select(o =>
@@ -265,7 +265,7 @@ internal sealed class TabsLens : GlassView, ILayerPainter
         t.MouseMove += OnMove;
         t.MouseLeftButtonUp += OnUp;
         t.LostMouseCapture += OnLost;
-        E.Wake();
+        E?.Wake();
     }
 
     void Appear()
@@ -282,7 +282,7 @@ internal sealed class TabsLens : GlassView, ILayerPainter
         dragX = x; dragY = downY;
         t.Moving = true;
         t.Paint();
-        E.Wake();
+        E?.Wake();
     }
 
     void Leave()
@@ -290,7 +290,7 @@ internal sealed class TabsLens : GlassView, ILayerPainter
         graceTimer?.Stop();
         if (!apart || pressed) return;
         leaving = true;
-        E.Wake();
+        E?.Wake();
     }
 
     void OnMove(object s, MouseEventArgs e)
@@ -300,7 +300,7 @@ internal sealed class TabsLens : GlassView, ILayerPainter
         moved = true;
         dragX = x;
         if (holdTimer?.IsEnabled == true) { holdTimer.Stop(); Appear(); }
-        E.Wake();
+        E?.Wake();
     }
 
     void OnLost(object s, MouseEventArgs e) => End(false, null);
@@ -340,7 +340,7 @@ internal sealed class TabsLens : GlassView, ILayerPainter
             else { graceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(GRACE) }; graceTimer.Tick += (_, _) => Leave(); graceTimer.Start(); }
         }
         dragX = dragY = null;
-        E.Wake();
+        E?.Wake();
     }
 
     public override bool Step(double dt)
@@ -361,7 +361,7 @@ internal sealed class TabsLens : GlassView, ILayerPainter
         bool d = K.Step(ref mh, goal.H, spring, dt);
         bool f = goal.R is double gr && K.Step(ref mr, gr, spring, dt);
         bool traveling = dragX is null && Math.Sqrt((mx.X - goal.X) * (mx.X - goal.X) + (my.X - goal.Y) * (my.X - goal.Y)) > target.Value.W * 0.06;
-        if (wasTraveling && !traveling && !pressed && !apart && !leaving) E.Light(this, brief: true);
+        if (wasTraveling && !traveling && !pressed && !apart && !leaving) E?.Light(this, brief: true);
         wasTraveling = traveling;
         bool open = pressed || traveling || apart;
         bool trav = open && !leaving && t.Moving;

@@ -90,6 +90,10 @@ public sealed class GlassEngine
         return e;
     }
 
+    /// <summary>The engine of the window <paramref name="d"/> is in, or null once it has left it (a page rebuilt
+    /// under a control still sends it a mouse-leave): there is nothing of it left to draw.</summary>
+    public static GlassEngine? Of(DependencyObject d) => Window.GetWindow(d) is { } w ? For(w) : null;
+
     readonly Window window;
     readonly GpuDevice gpu = GpuDevice.Shared;
     readonly List<GlassView> views = new();

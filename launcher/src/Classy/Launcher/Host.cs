@@ -135,6 +135,7 @@ sealed class Host
     }
 
     public void GetFsr() => Start(["-ExecutionPolicy", "Bypass", "-NoExit", "-File", "\"" + Path.Combine(Path.GetDirectoryName(PlayScript), "get-amd-fsr.ps1") + "\""]);
+    public void GetDlss() => Start(["-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit", "-File", "\"" + Path.Combine(Path.GetDirectoryName(PlayScript), "get-nvidia-sdks.ps1") + "\""]);
     public void GetMfgUnlocker() => Start(["-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit", "-File", "\"" + Path.Combine(Path.GetDirectoryName(PlayScript), "get-mfg-unlocker.ps1") + "\""]);
 
     /// <summary>Play: checks, saves the profile, starts play-foxhound.ps1 with the launcher's environment.</summary>
@@ -329,5 +330,6 @@ sealed class Host
         return legacy;
     }
 
+    public bool DlssPresent => Repo != null && File.Exists(Path.Combine(Repo, @"nvidia-sdk\Streamline\bin\x64\sl.interposer.dll")) && File.Exists(Path.Combine(Repo, @"nvidia-sdk\Streamline\bin\x64\nvngx_dlss.dll"));
     public bool FsrPresent => Repo != null && File.Exists(Path.Combine(Repo, @"amd-sdk\FidelityFX\bin\amd_fidelityfx_upscaler_dx12.dll"));
 }

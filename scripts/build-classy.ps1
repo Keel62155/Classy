@@ -14,7 +14,8 @@ shvi_core.dll, trainer.asi and the victory_density.asi world-density plugin), th
   <Out>\VIctoryTrainer\LICENSE, NOTICE.md, licenses\
   <Out>\BUILD-INFO.txt
 
-and zips that folder to dist\Classy-<version>-win-x64.zip, every file at the ZIP's root.
+and zips it to "dist\Classy <version>.zip", every file at the ZIP's root (without BUILD-INFO.txt, LICENSE,
+CREDITS.md and THIRD-PARTY-NOTICES.md, which stay in the folder and the source).
 
 "Play with VIctoryTrainer" uses the VIctoryTrainer folder next to Classy.exe, so nothing is installed
 anywhere else.
@@ -232,9 +233,13 @@ Set-Content -LiteralPath $info -Value $lines -Encoding ASCII
 
 # ------------------------------------------------------------------ zip
 if (-not $NoZip) {
-    $zip = Join-Path (Split-Path $Out -Parent) "Classy-$version-win-x64.zip"
+    # The release: the program and the trainer, without the build's own notes and the repository's top-level
+    # licence files (those stay in the staged folder and the source).
+    $zip = Join-Path (Split-Path $Out -Parent) "Classy $version.zip"
     Step "zipping $zip"
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-    Compress-Archive -Path (Join-Path $Out '*') -DestinationPath $zip -CompressionLevel Optimal
+    $leave = 'BUILD-INFO.txt', 'LICENSE', 'CREDITS.md', 'THIRD-PARTY-NOTICES.md'
+    $items = Get-ChildItem -LiteralPath $Out | Where-Object { $leave -notcontains $_.Name } | ForEach-Object { $_.FullName }
+    Compress-Archive -LiteralPath $items -DestinationPath $zip -CompressionLevel Optimal
 }
 Write-Host "Done: $Out (Classy $version, source $commit, VIctoryTrainer $trainerVersion). Start Classy.exe." -ForegroundColor Green
