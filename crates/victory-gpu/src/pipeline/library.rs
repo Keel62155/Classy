@@ -1289,6 +1289,46 @@ pub(crate) fn note_used(key: &str) {
     }
 }
 
+/// Keep the original early/slow/refused metadata and creation book independent
+/// of the storage format for compiled driver objects.
+pub(super) fn metadata_waiting() -> bool {
+    USED_CHANGED.load(Ordering::Relaxed)
+}
+
+pub(super) fn save_blob_metadata() {
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(dir) = DIR.get() else { return };
+    // Clear first: concurrent changes remain dirty for the next save.
+    USED_CHANGED.store(false, Ordering::Relaxed);
+    let used: Vec<String> = used().iter().flatten().cloned().collect();
+    let slow: Vec<String> = slow_ones()
+        .iter()
+        .flatten()
+        .map(|(key, ms)| format!("{key} {ms}"))
+        .collect();
+    let result = std::fs::create_dir_all(dir)
+        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
+        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+    if let Err(e) = result {
+        USED_CHANGED.store(true, Ordering::Relaxed);
+        tracing::warn!(error = %e, "pipeline blob metadata not saved");
+    }
+}
+
+pub(super) fn cached_pipeline(
+    name: &str,
+    kind: &str,
+    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    if super::blobs::enabled() {
+        super::blobs::pipeline(name, kind, create)
+    } else {
+        pipeline(name, load, || create(None))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1562,45 +1602,5 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
-    }
-}
-
-/// Keep the original early/slow/refused metadata and creation book independent
-/// of the storage format for compiled driver objects.
-pub(super) fn metadata_waiting() -> bool {
-    USED_CHANGED.load(Ordering::Relaxed)
-}
-
-pub(super) fn save_blob_metadata() {
-    static SAVING: Mutex<()> = Mutex::new(());
-    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(dir) = DIR.get() else { return };
-    // Clear first: concurrent changes remain dirty for the next save.
-    USED_CHANGED.store(false, Ordering::Relaxed);
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let slow: Vec<String> = slow_ones()
-        .iter()
-        .flatten()
-        .map(|(key, ms)| format!("{key} {ms}"))
-        .collect();
-    let result = std::fs::create_dir_all(dir)
-        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
-    if let Err(e) = result {
-        USED_CHANGED.store(true, Ordering::Relaxed);
-        tracing::warn!(error = %e, "pipeline blob metadata not saved");
-    }
-}
-
-pub(super) fn cached_pipeline(
-    name: &str,
-    kind: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
-    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
-) -> windows::core::Result<ID3D12PipelineState> {
-    if super::blobs::enabled() {
-        super::blobs::pipeline(name, kind, create)
-    } else {
-        pipeline(name, load, || create(None))
     }
 }

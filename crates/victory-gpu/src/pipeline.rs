@@ -982,6 +982,44 @@ pub(crate) fn container_names(container: &[u8]) -> Vec<String> {
     found
 }
 
+/// The shader's own name inside its container (`CS_ScreenProbes_TemporalResolve_a911b49c`,
+/// `alphaResolve:CS_...`), for the log: the first run of name characters around a stage
+/// prefix (`CS_`, `PS_`, `VS_`, `MS_`, `AS_`).
+pub(crate) fn container_name(container: &[u8]) -> Option<&str> {
+    let named = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b':';
+    let at = [&b"CS_"[..], b"PS_", b"VS_", b"MS_", b"AS_"]
+        .iter()
+        .filter_map(|p| container.windows(3).position(|w| w == *p))
+        .min()?;
+    let start = container[..at]
+        .iter()
+        .rposition(|&b| !named(b))
+        .map_or(0, |i| i + 1);
+    let end = container[at..]
+        .iter()
+        .position(|&b| !named(b))
+        .map_or(container.len(), |i| at + i);
+    std::str::from_utf8(&container[start..end]).ok()
+}
+
+/// For the F1 menu: whether this start runs the title's ray-traced bounce light's resolve
+/// (`CS_RaytracingResolve`): with the BVH builder, or `VICTORY_RT_RESOLVE=1`.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn bounce_light_runs() -> bool {
+    std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+        || std::env::var_os("VICTORY_RT_RESOLVE").is_some_and(|v| v != "0")
+}
+
+/// For the F1 menu: whether this start runs the water's tiled light (`make::water_light_left_out`:
+/// left out only with `VICTORY_WATER_LIGHT=0` on a host of 32-lane waves).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn water_light_runs() -> bool {
+    !(std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0")
+        && victory_shader::emit::host_settings()[0] == 32)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1138,42 +1176,4 @@ mod tests {
             );
         }
     }
-}
-
-/// The shader's own name inside its container (`CS_ScreenProbes_TemporalResolve_a911b49c`,
-/// `alphaResolve:CS_...`), for the log: the first run of name characters around a stage
-/// prefix (`CS_`, `PS_`, `VS_`, `MS_`, `AS_`).
-pub(crate) fn container_name(container: &[u8]) -> Option<&str> {
-    let named = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b':';
-    let at = [&b"CS_"[..], b"PS_", b"VS_", b"MS_", b"AS_"]
-        .iter()
-        .filter_map(|p| container.windows(3).position(|w| w == *p))
-        .min()?;
-    let start = container[..at]
-        .iter()
-        .rposition(|&b| !named(b))
-        .map_or(0, |i| i + 1);
-    let end = container[at..]
-        .iter()
-        .position(|&b| !named(b))
-        .map_or(container.len(), |i| at + i);
-    std::str::from_utf8(&container[start..end]).ok()
-}
-
-/// For the F1 menu: whether this start runs the title's ray-traced bounce light's resolve
-/// (`CS_RaytracingResolve`): with the BVH builder, or `VICTORY_RT_RESOLVE=1`.
-#[cfg(windows)]
-#[allow(dead_code)]
-pub(crate) fn bounce_light_runs() -> bool {
-    std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
-        || std::env::var_os("VICTORY_RT_RESOLVE").is_some_and(|v| v != "0")
-}
-
-/// For the F1 menu: whether this start runs the water's tiled light (`make::water_light_left_out`:
-/// left out only with `VICTORY_WATER_LIGHT=0` on a host of 32-lane waves).
-#[cfg(windows)]
-#[allow(dead_code)]
-pub(crate) fn water_light_runs() -> bool {
-    !(std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0")
-        && victory_shader::emit::host_settings()[0] == 32)
 }

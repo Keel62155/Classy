@@ -32,6 +32,7 @@
 //!   (`E_INVALIDARG`): vkd3d-proton's `d3d12_cached_pipeline_state_validate`.
 //!   The pipeline is then created without it, the code counted, and the
 //!   entry replaced.
+//!
 //! The Classy adaptation retains the existing creation book and early/slow/refused
 //! lists instead of replacing them with LARP's `created.rs`. Writer RAM is capped
 //! at 64 MiB. Wine-specific cache setup is not ported or validated in this stage.

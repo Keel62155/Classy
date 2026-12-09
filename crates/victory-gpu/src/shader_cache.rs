@@ -235,7 +235,7 @@ fn paired_key(container: &[u8]) -> Option<u8> {
     if native.stage != HwStage::Cs || !native.wave64 {
         return None;
     }
-    let parts: Vec<&[u8]> = c.parts.iter().map(|p| &p.data[..]).collect();
+    let parts: Vec<&[u8]> = c.parts.iter().map(|p| p.data).collect();
     paired_decision(&parts, std::env::var("VICTORY_WAVE64_PAIRED").ok().as_deref(), std::env::var("VICTORY_PAIRED_EXCLUDE").ok().as_deref())
 }
 

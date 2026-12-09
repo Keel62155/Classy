@@ -1,4 +1,4 @@
-﻿//! Host-memory admission for speculative texture work and reusable upload storage.
+//! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -260,6 +260,6 @@ mod tests {
         assert_eq!(host_texture_idle_for(7 * GIB, 64 * GIB), Some(1_000));
         assert_eq!(host_texture_idle_for(9 * GIB, 32 * GIB), None);
         assert_eq!(host_texture_idle_for(7 * GIB, 32 * GIB), Some(1_000));
-        assert_eq!(host_texture_idle_for(1 * GIB, 0), None);
+        assert_eq!(host_texture_idle_for(GIB, 0), None);
     }
 }

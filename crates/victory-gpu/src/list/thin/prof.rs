@@ -332,11 +332,14 @@ impl Prof {
         let (c, action) = class(op);
         // (Our boxes: a new address each time, nothing of the title's.)
         let h = if op == UPLOAD || op == EXTERNAL { mix(1, op) } else { w.iter().fold(mix(1, op), |h, &x| mix(h, x)) };
-        let patched = [P::COMPUTE_TABLE, P::GRAPHICS_TABLE, P::COMPUTE_VIEW, P::GRAPHICS_VIEW]
+        let patched = if [P::COMPUTE_TABLE, P::GRAPHICS_TABLE, P::COMPUTE_VIEW, P::GRAPHICS_VIEW]
             .into_iter()
             .any(|p| op == p as u64)
-            .then(|| mix(mix(2, op), w.first().copied().unwrap_or(0)))
-            .unwrap_or(h);
+        {
+            mix(mix(2, op), w.first().copied().unwrap_or(0))
+        } else {
+            h
+        };
         self.prev = Some((c, h, patched, action));
         LAST.set(Some(now));
     }
