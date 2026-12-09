@@ -382,7 +382,7 @@ static FLIPS: AtomicU64 = AtomicU64::new(0);
 /// The part of `[address, address + len)` inside `[start, end)`.
 fn clip_to(address: usize, len: usize, start: usize, end: usize) -> Option<(usize, usize)> {
     let (lo, hi) = (address.max(start), address.saturating_add(len).min(end));
-    (lo < hi).then_some((lo, hi - lo))
+    (lo < hi).then(|| (lo, hi - lo))
 }
 
 /// `[address, address + len)` without the parts in `cards` (sorted, as
@@ -667,17 +667,13 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
                 Some((buffer, offset, data))
             })
         };
-        match table_arena {
-            Some(Some(i)) => {
-                let a = &mut feed.arenas[i];
-                a.waiting = a.waiting.saturating_sub(1);
-                if sent {
-                    a.sent_in = a.sent_in.max(number);
-                }
+        // Oversized tables use their own buffer, retired above.
+        if let Some(Some(i)) = table_arena {
+            let a = &mut feed.arenas[i];
+            a.waiting = a.waiting.saturating_sub(1);
+            if sent {
+                a.sent_in = a.sent_in.max(number);
             }
-            // A table too long for an arena had a buffer of its own (retired
-            // above), or there was no table.
-            Some(None) | None => {}
         }
         sent
     };

@@ -201,10 +201,6 @@ pub(crate) fn dlss_mode() -> Option<&'static str> {
     PLAN.get().filter(|p| p.dlss).map(|p| p.asked.mode.name())
 }
 
-/// Why frame generation is off in this run, for the F1 menu; `None`: it runs, or nothing asked
-/// for it. (A shorter reading than Whiplash's: it was asked and is not live.)
-
-
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
 impl Drop for Library {

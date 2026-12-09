@@ -248,7 +248,7 @@ pub(crate) fn first_key(name: &str) -> Option<u8> {
     let Some(b) = config() else {
         return match (bit, axis) {
             (Some(bit), _) => super::FALLBACK_BUTTONS.iter().find(|(_, b)| *b == bit).map(|&(k, _)| k),
-            (_, Some(i)) => Some([b'Z', b'C', b'A', b'D', b'S', b'W'][i]),
+            (_, Some(i)) => Some(b"ZCADSW"[i]),
             _ => None,
         };
     };

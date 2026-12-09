@@ -1114,10 +1114,10 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
             if let Some(of) = instances(t, material).filter(|of| of.handles != 0) {
                 let root: u8 = load(descriptor + m.bind_root_at);
                 let view: u8 = load(descriptor + m.bind_view_at);
-                if (root != m.no_root_constant || view != 0) && of.slots != 0 {
-                    if stamp(t, &of, of.blocks) == 0 {
-                        table_written(t, &of);
-                    }
+                if (root != m.no_root_constant || view != 0) && of.slots != 0
+                    && stamp(t, &of, of.blocks) == 0
+                {
+                    table_written(t, &of);
                 }
                 let textures = usize::from(load::<u8>(descriptor + m.bind_textures_at));
                 let blocks_at = descriptor + m.bind_textures_at + 1 + textures;

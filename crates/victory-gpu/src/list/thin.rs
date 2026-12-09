@@ -392,9 +392,13 @@ impl Recording {
     /// [`translate`] of a stream, counted; whether it closed the list.
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
         let began = std::time::Instant::now();
-        let mut p = prof::on().then(|| prof::Prof::new(self.frame));
+        let p = prof::on().then(|| prof::Prof::new(self.frame));
         #[cfg(not(test))]
-        let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire), p.as_mut());
+        let (p, calls, closed) = {
+            let mut p = p;
+            let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire), p.as_mut());
+            (p, calls, closed)
+        };
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
         STATS[0].fetch_add(calls, Relaxed);

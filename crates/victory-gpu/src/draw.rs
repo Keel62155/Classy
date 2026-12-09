@@ -8101,7 +8101,7 @@ mod tests {
             e.step(90_000, 40_000, 0, false);
         }
         assert_eq!(e.cap, AUTO_LEAST_US);
-        assert!(AUTO_LEAST_US < AUTO_CALM_US);
+        const { assert!(AUTO_LEAST_US < AUTO_CALM_US); }
     }
 
     #[test]

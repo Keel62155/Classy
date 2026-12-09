@@ -6698,7 +6698,7 @@ float4 lit() : SV_Target { return 1.0; }
         let blocks = 468 * MIB;
         let buffers = 158 * MIB;
         let filled = 1707 * MIB;
-        let reserve = 1 * MIB;
+        let reserve = MIB;
         let old_targets = 1532 * MIB;
         let counted_old = used - blocks + buffers + old_targets;
         let counted_new = used - blocks + buffers + super::targets_kept(
@@ -6767,7 +6767,7 @@ float4 lit() : SV_Target { return 1.0; }
         let buffers = 59 * MIB;
         let targets = 407 * MIB;
         let filled = 1922 * MIB;
-        let reserve = 1 * MIB;
+        let reserve = MIB;
         let counted = used - free_blocks + buffers + targets;
         assert!(used >= budget && free_blocks >= reserve);
         assert_eq!(
@@ -6806,13 +6806,13 @@ float4 lit() : SV_Target { return 1.0; }
         let budget = 7029 * MIB;
         let used = 6072 * MIB;
         let filled = 1831 * MIB;
-        let reserve = 1 * MIB;
+        let reserve = MIB;
         assert_eq!(
             super::first_upload_headroom_from(Some([budget, used, 0, 0]), reserve, 128, filled, used, 0),
             957 * MIB - reserve
         );
         // The old flat cap would have let only 128 MiB through, 87% less.
-        assert!(128 * MIB * 7 < 957 * MIB);
+        const { assert!(128 * MIB * 7 < 957 * MIB); }
     }
 
     /// Each guard that can refuse a never-uploaded slot is named, so a log

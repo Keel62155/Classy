@@ -4079,7 +4079,7 @@ fn paired_excluded(c: &Container) -> bool {
 fn program_name<'a>(c: &Container<'a>) -> Option<&'a str> {
     let named = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     c.parts.iter().find_map(|part| {
-        let d = &part.data[..];
+        let d = part.data;
         let at = [&b"CS_"[..], b"PS_", b"VS_", b"MS_"].iter().filter_map(|p| d.windows(3).position(|w| w == *p)).min()?;
         let end = d[at..].iter().position(|&b| !named(b)).map_or(d.len(), |i| at + i);
         std::str::from_utf8(&d[at..end]).ok()
