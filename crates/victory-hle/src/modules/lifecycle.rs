@@ -488,6 +488,41 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 }
 
 /// Puts our procedure in front of the title's.
+/// Optional user-provided artwork. Windows borrows the icon handles,
+/// so keep them live for the duration of the process.
+fn set_game_window_icon(hwnd: HWND) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::OnceLock;
+
+    static ICONS: OnceLock<[isize; 2]> = OnceLock::new();
+    let icons = ICONS.get_or_init(|| {
+        let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+            return [0; 2];
+        };
+        let path = std::path::PathBuf::from(base).join("Classy").join("gta-vi.ico");
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        [
+            (wm::SM_CXICON, wm::SM_CYICON),
+            (wm::SM_CXSMICON, wm::SM_CYSMICON),
+        ]
+        .map(|(x, y)| {
+            // SAFETY: wide is a live, NUL-terminated file path.
+            unsafe {
+                wm::LoadImageW(
+                    std::ptr::null_mut(), wide.as_ptr(), wm::IMAGE_ICON,
+                    wm::GetSystemMetrics(x), wm::GetSystemMetrics(y), wm::LR_LOADFROMFILE,
+                ) as isize
+            }
+        })
+    });
+    for (kind, icon) in [wm::ICON_BIG, wm::ICON_SMALL].into_iter().zip(*icons) {
+        if icon != 0 {
+            // SAFETY: hwnd belongs to the game thread and the icon remains live.
+            unsafe { wm::SendMessageW(hwnd, wm::WM_SETICON, kind as usize, icon) };
+        }
+    }
+}
+
 fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
     if hwnd.is_null() {
         return;
@@ -500,6 +535,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if wm::GetParent(hwnd).is_null() {
             fullscreen(hwnd, orig_w, orig_h);
+            set_game_window_icon(hwnd);
             english_input();
             capture_mouse(hwnd, true);
         }
