@@ -225,12 +225,13 @@ public partial class MainWindow
         Add(rc);
 
         var (sc, srows) = U.Card(L("Controls and start-up", "Sterowanie i start"));
-        var pr = new GlassTabs([new("auto", Str.Tr("pr_auto")), new("kbm", Str.Tr("pr_kbm")), new("pad", Str.Tr("pr_pad"))], C.Prompts, GlassSize.Md) { Name = "Prompts" };
-        var (pbox, phint) = U.Choice(Str.Tr("prompts"), " ", pr);
-        void PromptHint() => phint.Text = C.Prompts == "auto" ? Str.Tr("prompts_hint") + " " + Str.Tr(Logic.PadConnected() ? "pad_yes" : "pad_no") : Str.Tr("prompts_hint");
-        PromptHint();
-        pr.ValueChanged += v => { C.Prompts = v; PromptHint(); Sync(); };
-        U.Add(srows, pbox);
+        var bindings = new GlassButton { Size = GlassSize.Md, Content = L("Edit TrueKeys bindings", "Edytuj TrueKeys"), Name = "TrueKeysBindings" };
+        bindings.Click += (_, _) => {
+            var file = Path.Combine(host.Repo, "truekeys.ini");
+            if (File.Exists(file)) { var open = new System.Diagnostics.ProcessStartInfo("notepad.exe") { UseShellExecute = true }; open.ArgumentList.Add(file); System.Diagnostics.Process.Start(open); }
+            else MessageBox.Show(L("Extract the complete Classy 1.0.2 release first.", "Najpierw rozpakuj pełne wydanie Classy 1.0.2."));
+        };
+        U.Add(srows, new U.SettingRow("TrueKeys 0.2.1", L("Native keyboard/mouse actions and contextual keycaps. Physical controllers automatically retain controller input and prompts. Saved bindings reload while playing.", "Natywna klawiatura i mysz. Kontroler automatycznie zachowuje swoje przyciski i podpowiedzi."), false, bindings));
         var preload = new GlassSwitch(C.Preload) { Name = "Preload" };
         preload.Toggled += on => { C.Preload = on; Sync(); };
         U.Add(srows, new U.SettingRow(Str.Tr("preload"), Str.Tr("preload_hint"), true, preload));

@@ -100,3 +100,7 @@ Thumbs.db
 # trainer dependencies' own files, kept as their projects ship them
 !/launcher/shaders/**/*.cso
 !/third_party/**
+
+/third_party/truekeys/assets/keycaps/glyphs.bin
+/third_party/truekeys/target/
+/third_party/truekeys/out/

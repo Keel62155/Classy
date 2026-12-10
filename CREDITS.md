@@ -53,3 +53,12 @@ VIctoryTrainer 2.1.5 (`trainer/VIctoryTrainer`) is a modified version of ScriptH
 (CC BY 4.0). See `trainer/VIctoryTrainer/victorytrainer/NOTICE.md`; in a built copy,
 `VIctoryTrainer\NOTICE.md` and `VIctoryTrainer\licenses\`. Its C/C++ dependencies (Dear ImGui,
 MinHook, Zydis, Zycore) are in `third_party/` with their licences.
+
+## TrueKeys 0.2.1
+
+Keyboard/mouse actions, native mouse camera, menus and contextual keycaps use
+[FiveNine/truekeys](https://github.com/FiveNine/truekeys) at tag v0.2.1,
+commit `0ef7fcc46ce3454fa9e2535e34c59faba00e7260` (MIT). Original implementation
+is included under third_party/truekeys, with a documented Classy host adapter.
+Kenney Input Prompts artwork is CC0; both upstream notices accompany releases.
+The original Windows installer DLL is not substituted for a game DLL.

@@ -322,7 +322,7 @@ fn capture_mouse(hwnd: HWND, active: bool) {
 }
 
 pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
-    if !enabled("VICTORY_MOUSE_CAPTURE") { return None; }
+    if super::gameinput::truekeys_active() || !enabled("VICTORY_MOUSE_CAPTURE") { return None; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: sampling and warping serialize with capture/focus messages.
     unsafe {
@@ -537,6 +537,13 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
             fullscreen(hwnd, orig_w, orig_h);
             set_game_window_icon(hwnd);
             english_input();
+            if super::gameinput::truekeys_active() {
+                use windows_sys::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE};
+                let raw = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: 0, hwndTarget: hwnd };
+                if RegisterRawInputDevices(&raw, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+                    tracing::warn!("TrueKeys: raw mouse registration failed");
+                }
+            }
             capture_mouse(hwnd, true);
         }
     }
@@ -613,7 +620,10 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    if message == wm::WM_MOUSEWHEEL {
+    if super::gameinput::truekeys_active() && matches!(message, wm::WM_INPUT | wm::WM_MOUSEWHEEL | wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN) {
+        super::gameinput::truekeys_mouse_used();
+    }
+    if message == wm::WM_MOUSEWHEEL && !super::gameinput::truekeys_active() {
         super::gameinput::mnk::wheel_scroll(hwnd, ((wparam >> 16) as u16 as i16).into());
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.

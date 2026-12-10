@@ -463,9 +463,12 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
+    #[cfg(windows)]
+    if execute { crate::truekeys::start(&image, build.is_some(), title_dir)?; }
+    // TrueKeys exclusively owns prompt hooks while active.
     // VICTORY_PROMPTS=pad: the title's own gamepad pictures, no hook.
     #[cfg(windows)]
-    if execute && std::env::var_os("VICTORY_PROMPTS").is_none_or(|mode| mode != "pad" && mode != "gamepad") {
+    if execute && !victory_hle::modules::gameinput::truekeys_active() && std::env::var_os("VICTORY_PROMPTS").is_none_or(|mode| mode != "pad" && mode != "gamepad") {
         show_keys_in_prompts(&image, build);
     }
     if execute {

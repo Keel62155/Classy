@@ -18,6 +18,8 @@ mod memcmp;
 mod replay;
 mod run;
 #[cfg(windows)]
+mod truekeys;
+#[cfg(windows)]
 mod scripthook_host;
 mod shader;
 mod translate;

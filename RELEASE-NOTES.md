@@ -1,3 +1,25 @@
+# Classy 1.0.1 — TrueKeys rebuild
+
+- Integrates TrueKeys **0.2.1** from its original MIT-licensed source, including
+  native keyboard actions, raw mouse camera, menus and contextual keycaps.
+- Fixes startup input by running the original TrueKeys control step from Classy's
+  title-facing input reads and passing its actual keyboard snapshot. Space was
+  verified in-game with mouse acceptance isolated.
+- Suppresses Classy's former keyboard-to-pad mapping and prompt replacement
+  while TrueKeys is active, keeping real controller devices available.
+- Adds an Edit TrueKeys bindings button using the existing native Glass style.
+- Preserves latest main's native Liquid Glass UI, Classy icon, renderer settings,
+  performance optimizations and VIctoryTrainer compatibility.
+- Builds TrueKeys automatically with BUILD.cmd and includes its configuration,
+  generated icons and upstream licenses.
+- Packages every runtime payload at the ZIP root; INSTALL.cmd verifies payload
+  hashes and restores required subdirectories, preserving profiles and bindings.
+
+TrueKeys startup is limited to its supported retail build. A separately installed
+TrueKeys game-DLL stand-in must be removed before using this integrated runtime.
+Only the local integration's verification report establishes what was tested;
+no performance or full gameplay compatibility claim is implied by compilation.
+
 # Classy 1.0.1
 
 ## New

@@ -1,0 +1,11 @@
+{
+  "release": "1.0.1",
+  "base_repository": "https://github.com/Keel62155/Classy",
+  "base_commit": "ce7b2ef0ef7a676136857c4c5231c013f33772af",
+  "truekeys_repository": "https://github.com/FiveNine/truekeys",
+  "truekeys_tag": "v0.2.1",
+  "truekeys_commit": "0ef7fcc46ce3454fa9e2535e34c59faba00e7260",
+  "integration_notes": "third_party/truekeys/CLASSY-ADAPTER.md",
+  "verification": "TRUEKEYS-VERIFICATION.md",
+  "gameplay_status": "Space startup action verified through held host input with mouse acceptance isolated; full world controls blocked by critical physical-memory pressure."
+}

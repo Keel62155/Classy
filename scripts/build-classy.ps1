@@ -6,7 +6,7 @@ Builds Classy: the launcher, the runtime and VIctoryTrainer, staged as one ready
 Builds victory.exe (cargo), Classy.exe (dotnet publish of launcher\src\Classy) and VIctoryTrainer (CMake:
 shvi_core.dll, trainer.asi and the victory_density.asi world-density plugin), then stages them as:
 
-  <Out>\Classy.exe, shaders\, victory.exe, play-foxhound.ps1, get-*.ps1, Get-*.cmd, bindings.ini
+  <Out>\Classy.exe, shaders\, victory.exe, play-foxhound.ps1, get-*.ps1, Get-*.cmd, truekeys.dll, truekeys.ini, input_icons_truekeys.gfx
   <Out>\LICENSE, CREDITS.md, THIRD-PARTY-NOTICES.md, licenses\dotnet\
   <Out>\VIctoryTrainer\shvi\shvi_core.dll
                            plugins\trainer.asi, plugins\victory_density.asi
@@ -14,8 +14,8 @@ shvi_core.dll, trainer.asi and the victory_density.asi world-density plugin), th
   <Out>\VIctoryTrainer\LICENSE, NOTICE.md, licenses\
   <Out>\BUILD-INFO.txt
 
-and zips it to "dist\Classy <version>.zip", every file at the ZIP's root (without BUILD-INFO.txt, LICENSE,
-CREDITS.md and THIRD-PARTY-NOTICES.md, which stay in the folder and the source).
+Creates a flat ZIP beside Out. INSTALL.cmd restores shader/trainer subdirectories.
+Required license and attribution notices are included; development reports are excluded.
 
 "Play with VIctoryTrainer" uses the VIctoryTrainer folder next to Classy.exe, so nothing is installed
 anywhere else.
@@ -29,11 +29,11 @@ and CMake 3.24 or newer. The trainer's C/C++ dependencies come from third_party\
 .\scripts\build-classy.ps1 -Out D:\Games\Classy -Jobs 2 -TrainerTests
 #>
 param(
-    # Where the finished folder goes (default dist\Classy). An existing folder is replaced only if this
-    # script made it (it has BUILD-INFO.txt from here).
+    # Where the finished folder goes (default dist\Classy). Existing owned output
+    # retains profiles and user bindings.
     [string]$Out = '',
     # Compiler jobs for cargo, dotnet and MSBuild.
-    [ValidateRange(1, 64)][int]$Jobs = 3,
+    [ValidateRange(1, 6)][int]$Jobs = 6,
     # Priority for this script and every compiler it starts (they inherit it).
     [ValidateSet('Idle', 'BelowNormal', 'Normal')][string]$Priority = 'Idle',
     # The VIctoryTrainer source tree (default trainer\VIctoryTrainer).
@@ -63,6 +63,12 @@ $work = Join-Path $root 'target\classy-build'  # target\ is git-ignored
 $project = Join-Path $root 'launcher\src\Classy\Classy.csproj'
 (Get-Process -Id $PID).PriorityClass = $Priority
 
+function Clear-BuildDirectory([string]$path) {
+    $resolved = [IO.Path]::GetFullPath($path)
+    $boundary = [IO.Path]::GetFullPath($work).TrimEnd('\') + '\'
+    if (!$resolved.StartsWith($boundary, [StringComparison]::OrdinalIgnoreCase)) { throw "Refusing cleanup outside build directory" }
+    Remove-Item -LiteralPath $resolved -Recurse -Force
+}
 function Step([string]$m) { Write-Host "== $m" -ForegroundColor Cyan }
 function Invoke-Tool([string]$exe, [string[]]$arguments) {
     # Compilers write progress to stderr; under Windows PowerShell's Stop that would end the script.
@@ -80,6 +86,12 @@ function Get-GitLine([string[]]$arguments) {
 function Copy-Into([string]$from, [string]$to) {
     if (-not (Test-Path -LiteralPath $from -PathType Leaf)) { throw "missing build output: $from" }
     New-Item -ItemType Directory -Force (Split-Path $to -Parent) | Out-Null
+    if ([IO.Path]::GetFileName($to) -eq 'truekeys.ini' -and (Test-Path -LiteralPath $to)) {
+        if ((Get-FileHash -LiteralPath $from).Hash -ne (Get-FileHash -LiteralPath $to).Hash) {
+            Copy-Item -LiteralPath $from -Destination ($to + '.new-defaults') -Force
+        }
+        return
+    }
     Copy-Item -LiteralPath $from -Destination $to -Force
 }
 
@@ -119,10 +131,18 @@ if (-not $SkipVictory) {
 }
 if (-not (Test-Path -LiteralPath $victory)) { throw "victory.exe not found at $victory (build it, or drop -SkipVictory)." }
 
+# ------------------------------------------------------------------ TrueKeys 0.2.1 (original MIT source + host adapter)
+Step 'TrueKeys 0.2.1 runtime and contextual icon library'
+Invoke-Tool 'python' @((Join-Path $root 'scripts\prepare-truekeys.py'))
+$truekeysRoot = Join-Path $root 'third_party\truekeys'
+$truekeysTarget = Join-Path $work 'truekeys'
+Invoke-Tool 'cargo' @('build', '--release', '--locked', '--manifest-path', (Join-Path $truekeysRoot 'Cargo.toml'),
+    '--target-dir', $truekeysTarget, '-p', 'truekeys-runtime', '--jobs', "$Jobs")
+
 # ------------------------------------------------------------------ Classy.exe
 Step "Classy.exe (dotnet publish, $Jobs jobs)"
 $publish = Join-Path $work 'classy-publish'
-if (Test-Path -LiteralPath $publish) { Remove-Item -LiteralPath $publish -Recurse -Force }
+if (Test-Path -LiteralPath $publish) { Clear-BuildDirectory $publish }
 Invoke-Tool 'dotnet' @('publish', $project, '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true',
     '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:DebugType=none',
     "-m:$Jobs", '-nologo', '-v:m', '-o', $publish)
@@ -160,7 +180,7 @@ if (Test-Path -LiteralPath $Out) {
     if (-not ((Test-Path -LiteralPath $info) -and (Select-String -LiteralPath $info -Pattern 'scripts\\build-classy.ps1' -Quiet))) {
         throw "$Out already exists and was not made by this script. Choose another -Out."
     }
-    Remove-Item -LiteralPath $Out -Recurse -Force
+    # Preserve profiles, saves and custom bindings when rebuilding an owned staging folder.
 }
 New-Item -ItemType Directory -Force $Out | Out-Null
 
@@ -173,7 +193,11 @@ $files = [ordered]@{
     'get-nvidia-sdks.ps1'    = Join-Path $root 'scripts\get-nvidia-sdks.ps1'
     'Get-AMD-FSR.cmd'        = Join-Path $root 'Get-AMD-FSR.cmd'
     'Get-NVIDIA-DLSS.cmd'    = Join-Path $root 'Get-NVIDIA-DLSS.cmd'
-    'bindings.ini'           = Join-Path $root 'bindings.ini'
+    'truekeys.dll'           = Join-Path $truekeysTarget 'release\truekeys_runtime.dll'
+    'truekeys.ini'           = Join-Path $truekeysRoot 'config\truekeys.ini'
+    'input_icons_truekeys.gfx' = Join-Path $truekeysRoot 'out\input_icons_truekeys.gfx'
+    'TrueKeys-LICENSE.txt'   = Join-Path $truekeysRoot 'LICENSE'
+    'Kenney-Input-LICENSE.txt' = Join-Path $truekeysRoot 'assets\kenney\License.txt'
     'LICENSE'                = Join-Path $root 'LICENSE'
     'CREDITS.md'             = Join-Path $root 'CREDITS.md'
     'THIRD-PARTY-NOTICES.md' = Join-Path $root 'THIRD-PARTY-NOTICES.md'
@@ -193,7 +217,9 @@ $files = [ordered]@{
     'VIctoryTrainer\licenses\Zycore-LICENSE.txt'       = Join-Path $deps.zycore 'LICENSE'
 }
 foreach ($name in $files.Keys) { Copy-Into $files[$name] (Join-Path $Out $name) }
-Copy-Item -Recurse -LiteralPath (Join-Path $publish 'shaders') -Destination (Join-Path $Out 'shaders')
+Get-ChildItem -LiteralPath (Join-Path $publish 'shaders') -Recurse -File | ForEach-Object {
+    Copy-Into $_.FullName (Join-Path $Out ('shaders\' + $_.FullName.Substring((Join-Path $publish 'shaders').Length + 1)))
+}
 
 # ------------------------------------------------------------------ check
 Step 'checking the result'
@@ -233,13 +259,31 @@ Set-Content -LiteralPath $info -Value $lines -Encoding ASCII
 
 # ------------------------------------------------------------------ zip
 if (-not $NoZip) {
-    # The release: the program and the trainer, without the build's own notes and the repository's top-level
-    # licence files (those stay in the staged folder and the source).
+    # Flat payload, including all legally required notices. INSTALL.cmd restores
+    # the runtime's directory layout locally; no existing profile is replaced.
     $zip = Join-Path (Split-Path $Out -Parent) "Classy $version.zip"
+    $flat = Join-Path $work 'flat-package'
+    if (Test-Path -LiteralPath $flat) { Clear-BuildDirectory $flat }
+    New-Item -ItemType Directory -Force $flat | Out-Null
+    $layout = @()
+    $releaseFiles = @($files.Keys | ForEach-Object { [pscustomobject]@{ FullName = $files[$_]; Relative = $_ } })
+    $releaseFiles += @(Get-ChildItem -LiteralPath (Join-Path $publish 'shaders') -Recurse -File | ForEach-Object {
+        [pscustomobject]@{ FullName = $_.FullName; Relative = 'shaders\' + $_.FullName.Substring((Join-Path $publish 'shaders').Length + 1) }
+    })
+    foreach ($file in $releaseFiles) {
+        $rel = $file.Relative
+        if ($rel -eq 'BUILD-INFO.txt') { continue }
+        $payload = $rel.Replace('\', '__')
+        if (Test-Path -LiteralPath (Join-Path $flat $payload)) { throw "Flat payload collision: $payload" }
+        Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $flat $payload) -Force
+        $layout += [pscustomobject]@{ Payload = $payload; Target = $rel; SHA256 = (Get-FileHash -LiteralPath $file.FullName).Hash }
+    }
+    $layout | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $flat 'install-layout.json') -Encoding UTF8
+    Copy-Into (Join-Path $root 'scripts\install-classy.ps1') (Join-Path $flat 'install-classy.ps1')
+    Copy-Into (Join-Path $root 'INSTALL.cmd') (Join-Path $flat 'INSTALL.cmd')
     Step "zipping $zip"
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-    $leave = 'BUILD-INFO.txt', 'LICENSE', 'CREDITS.md', 'THIRD-PARTY-NOTICES.md'
-    $items = Get-ChildItem -LiteralPath $Out | Where-Object { $leave -notcontains $_.Name } | ForEach-Object { $_.FullName }
-    Compress-Archive -LiteralPath $items -DestinationPath $zip -CompressionLevel Optimal
+    Compress-Archive -Path (Join-Path $flat '*') -DestinationPath $zip -CompressionLevel Optimal
+
 }
 Write-Host "Done: $Out (Classy $version, source $commit, VIctoryTrainer $trainerVersion). Start Classy.exe." -ForegroundColor Green
