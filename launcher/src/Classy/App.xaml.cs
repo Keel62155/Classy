@@ -21,6 +21,16 @@ public partial class App : Application
             return;
         }
         string? Arg(string name) { int i = Array.IndexOf(a, name); return i >= 0 && i + 1 < a.Length ? a[i + 1] : null; }
+        if (Arg("--larp-selftest") is { } larpTestOut)
+        {
+            int code;
+            using (var sw = new StreamWriter(larpTestOut))
+            {
+                var previous = Console.Out; Console.SetOut(sw);
+                try { code = Launcher.LarpSelfTest.Run(); } catch (Exception ex) { sw.WriteLine(ex); code = 1; } finally { Console.SetOut(previous); }
+            }
+            Shutdown(code); return;
+        }
         // --selftest out.txt: the launcher logic's own checks (the earlier launcher's --selftest), written to a file.
         if (Arg("--selftest") is { } testOut)
         {
@@ -48,6 +58,12 @@ public partial class App : Application
         if (Arg("--dryrun") is { } dryOut)
         {
             var c = host.Cfg;
+            if (host.IsLarp)
+            {
+                var plan = host.Larp.Plan(c.LarpEnvOverrides);
+                File.WriteAllText(dryOut, plan.FileName + Environment.NewLine + string.Join("\n", plan.ArgumentList) + Environment.NewLine + string.Join("\n", plan.Environment.Where(p => p.Key.StartsWith("LARP_")).OrderBy(p => p.Key).Select(p => p.Key + "=" + p.Value)));
+                Shutdown(0); return;
+            }
             if (host.PlayScript == null) { File.WriteAllText(dryOut, "play-foxhound.ps1 not found" + Environment.NewLine); Shutdown(2); return; }
             var hw = Launcher.Hw.Gather();
             host.SetHw(hw);

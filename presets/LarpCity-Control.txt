@@ -1,0 +1,5 @@
+# Conservative checkpoint. Preserve existing graphics/resolution settings.
+VICTORY_PIPELINE_WORKERS=6
+VICTORY_FAST_HEAP_TABLES=0
+VICTORY_RESOURCE_REAPER=0
+VICTORY_WARM_MANIFEST=0

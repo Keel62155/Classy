@@ -104,3 +104,6 @@ Thumbs.db
 /third_party/truekeys/assets/keycaps/glyphs.bin
 /third_party/truekeys/target/
 /third_party/truekeys/out/
+
+# Python verification helpers
+__pycache__/

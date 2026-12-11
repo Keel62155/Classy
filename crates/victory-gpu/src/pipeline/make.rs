@@ -588,15 +588,23 @@ impl Pending {
                 && self.graphics.is_some()
                 && !self.used.load(Ordering::Acquire)
                 && !self.scene_input;
-            let (mut made, passed, mut cached) = match catch_unwind(AssertUnwindSafe(|| {
+            let manifest = if warming {super::manifest::expected(&self.key)} else {None};
+            let skip = super::manifest::can_skip(warming,manifest.is_some(),manifest.as_ref().is_some_and(|name|super::blobs::on_disk(name)));
+            let (mut made, passed, mut cached, described) = if skip {
+                super::manifest::skipped();
+                (None,true,true,None)
+            } else {match catch_unwind(AssertUnwindSafe(|| {
                 super::blobs::unless_on_disk(warming, build)
             })) {
                 Ok(result) => result,
                 Err(_) => {
                     tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
-                    (None, false, false)
+                    (None, false, false, None)
                 }
-            };
+            }};
+            if (made.is_some() || passed) && let Some(name)=described {
+                super::manifest::note(&self.key,&name);
+            }
             // Decide under the same lock as start(). A first draw can race a
             // disk-only warm; never publish its intentional E_ABORT as failure.
             let mut passed = passed;

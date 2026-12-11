@@ -1,0 +1,9 @@
+Microsoft Visual C++ Runtime (x64 release DLLs)
+Copyright Microsoft Corporation. All rights reserved.
+
+Unmodified release msvcp140.dll, vcruntime140.dll and vcruntime140_1.dll are bundled app-local as dependencies. No debug/nonredistributable libraries are included. Redistribution is subject to the applicable Visual Studio Microsoft Software License Terms. The files are not relicensed under GPL.
+
+Authoritative redistributable list (checked December 11, 2026):
+https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
+Visual C++ deployment guidance:
+https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files

@@ -1,0 +1,7 @@
+# LarpCity's built-in LARP_INPUT_SCRIPT diagnostic format.
+# Opt-in test harness only: never enable in a normal player profile.
+# Stable held presses avoid losing short OS-injected key events between polls.
+15s press A 600
+30s press A 600
+45s press A 600
+60s press A 600

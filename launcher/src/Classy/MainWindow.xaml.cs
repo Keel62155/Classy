@@ -166,6 +166,8 @@ public partial class MainWindow : Window, Tools.IScriptHost
         bool wasRunning = false;
         heroRefresh.Add(() =>
         {
+            trainer.IsEnabled = true;
+            trainer.ToolTip = host.IsLarp ? "Loads VIctoryTrainer from its separate profile. F4 opens the trainer; LarpCity keeps its own settings menu." : null;
             // The game has ended: the buttons are handed back (the droplet splits off again).
             if (wasRunning && !host.Running) { play.Reset(); trainer.Reset(); }
             wasRunning = host.Running;
@@ -236,6 +238,17 @@ public partial class MainWindow : Window, Tools.IScriptHost
         st.Children.Add(g);
         heroRefresh.Add(() =>
         {
+            if (host.IsLarp)
+            {
+                var profile = host.Larp;
+                preset.Text = "LarpCity · " + LarpPresentation.Label(profile.Preset);
+                values[0].Text = LarpPresentation.Label(profile.Read(profile.SettingsFile, "picture", "resolution"));
+                string upscaler = profile.Read(profile.SettingsFile, "picture", "upscaler");
+                values[1].Text = upscaler == "off" ? "Off" : LarpPresentation.Label(upscaler) + " " + LarpPresentation.Label(profile.Read(profile.SettingsFile, "picture", "upscaler_mode"));
+                values[2].Text = LarpPresentation.Label(profile.Read(profile.SettingsFile, "picture", "frame_generation"));
+                values[3].Text = profile.Read(profile.OptionsFile, "", "frame_rate", "60") + " FPS";
+                return;
+            }
             preset.Text = PresetLabel(C.Preset);
             values[0].Text = Res(Logic.OutputSize(C));
             string d = C.Dlss;
@@ -343,7 +356,9 @@ public partial class MainWindow : Window, Tools.IScriptHost
         refresh.Clear();
         groups.Clear();
         page.Children.Clear();
-        if (tab == "gfx") Graphics(); else if (tab == "perf") Performance(); else SystemTab();
+        RuntimeSelector();
+        if (host.IsLarp) LarpPage();
+        else if (tab == "gfx") Graphics(); else if (tab == "perf") Performance(); else SystemTab();
         Sync();
         if (rise) { scroller.ScrollToVerticalOffset(0); U.Rise(page); }
         else scroller.ScrollToVerticalOffset(keep);

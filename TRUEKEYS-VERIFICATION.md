@@ -1,4 +1,6 @@
-# Classy 1.0.1 — TrueKeys verification
+> Historical development evidence from the listed commits. These results do not certify the Classy 2.0.0 trainer compatibility preview.
+
+# Classy 2.0.0 — TrueKeys verification
 
 Base: Classy main ce7b2ef0ef7a676136857c4c5231c013f33772af.
 TrueKeys: FiveNine/truekeys v0.2.1, 0ef7fcc46ce3454fa9e2535e34c59faba00e7260.
@@ -68,7 +70,7 @@ callbacks and that neutral-pad history remains bounded. These are automated
 checks; fresh in-game verification remains for the user.
 
 ## In-game result and final release naming
-The user requested Classy 1.0.1.zip; launcher and installer metadata now use 1.0.1.
+The user requested Classy 2.0.0.zip; launcher and installer metadata now use 1.0.1.
 Space startup acceptance PASSED in an isolated run: menu Mouse1 acceptance was
 temporarily disabled, the host held VK_SPACE for one second, TrueKeys logged
 DOWN Space / key:Enter / FRONTEND_ACCEPT, and the screen advanced into loading.

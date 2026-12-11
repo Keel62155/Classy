@@ -229,7 +229,7 @@ public partial class MainWindow
         bindings.Click += (_, _) => {
             var file = Path.Combine(host.Repo, "truekeys.ini");
             if (File.Exists(file)) { var open = new System.Diagnostics.ProcessStartInfo("notepad.exe") { UseShellExecute = true }; open.ArgumentList.Add(file); System.Diagnostics.Process.Start(open); }
-            else MessageBox.Show(L("Extract the complete Classy 1.0.2 release first.", "Najpierw rozpakuj pełne wydanie Classy 1.0.2."));
+            else MessageBox.Show(L("Extract the complete Classy 2.0.0 release first.", "Najpierw rozpakuj pełne wydanie Classy 2.0.0."));
         };
         U.Add(srows, new U.SettingRow("TrueKeys 0.2.1", L("Native keyboard/mouse actions and contextual keycaps. Physical controllers automatically retain controller input and prompts. Saved bindings reload while playing.", "Natywna klawiatura i mysz. Kontroler automatycznie zachowuje swoje przyciski i podpowiedzi."), false, bindings));
         var preload = new GlassSwitch(C.Preload) { Name = "Preload" };
@@ -318,6 +318,7 @@ public partial class MainWindow
 
     void SystemTab()
     {
+        ReleaseAbout();
         var (pc, prow) = U.Card(Str.Tr("pc"));
         var hw = host.Hw;
         FrameworkElement Kv(string k, string v)
@@ -389,6 +390,13 @@ public partial class MainWindow
         rb.Click += (_, _) => host.Report();
         U.Add(rrow, new U.SettingRow(L("Create report", "Utwórz raport"), Str.Tr("report_d"), false, rb));
         Add(rc);
+    }
+
+    void ReleaseAbout()
+    {
+        var (card, rows) = U.Card("About Classy 2.0.0");
+        U.Add(rows, U.Para("Compatibility Preview · VIctoryTrainer 2.2.0 · LarpCity 1.3.0. Liquid Glass launcher with separate runtime profiles. LarpCity trainer startup is verified; interactive trainer gameplay and overhead still require validation. Required licenses accompany this installation.", 12.5, U.White(.65), 19));
+        Add(card);
     }
 
     // ------------------------------------------------------------------ runtime groups

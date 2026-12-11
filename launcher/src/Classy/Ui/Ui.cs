@@ -1,6 +1,10 @@
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Automation;
+using System.Windows.Data;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
@@ -102,6 +106,8 @@ public static class U
         public readonly Line Title;
         public readonly TextBlock Hint;
         public readonly Border Changed;
+        public readonly Button Help;
+        readonly Popup helpPopup;
         public SettingRow(string title, string? hint, bool warn, FrameworkElement control)
         {
             Margin = new Thickness(0, 12, 0, 12);
@@ -111,16 +117,46 @@ public static class U
             var top = new StackPanel { Orientation = Orientation.Horizontal };
             Title = Line(title, 13.5, FontWeights.Medium, Brushes.White, 20.25);
             top.Children.Add(Title);
+            Hint = Para(hint ?? "", 12.5, White(0.8), 18.75);
+            Hint.Visibility = Visibility.Collapsed; // Help lives behind the info icon.
+            Help = new Button { Content = "i", Width = 20, Height = 20, Margin = new Thickness(8, 0, 0, 0),
+                Foreground = White(.7), FontSize = 12, FontWeight = FontWeights.SemiBold,
+                FontFamily = Text, Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center,
+                Template = InfoTemplate };
+            AutomationProperties.SetName(Help, "About " + title);
+            FrameworkElement HelpBody()
+            {
+                var panel = new StackPanel { MaxWidth = 330 };
+                panel.Children.Add(Para(title, 13.5, White(.95), 20, FontWeights.SemiBold, Display));
+                var body = Para("", 12.5, White(.75), 19);
+                body.Margin = new Thickness(0, 6, 0, 0);
+                body.SetBinding(TextBlock.TextProperty, new Binding(nameof(TextBlock.Text)) { Source = Hint });
+                panel.Children.Add(body);
+                return panel;
+            }
+            var tip = new ToolTip { Content = HelpSurface(HelpBody()), Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0), Padding = new Thickness(0), HasDropShadow = false,
+                Template = HelpToolTipTemplate, Placement = PlacementMode.Bottom, PlacementTarget = Help,
+                HorizontalOffset = -6, VerticalOffset = 2 };
+            Help.ToolTip = tip;
+            ToolTipService.SetInitialShowDelay(Help, 250);
+            ToolTipService.SetShowDuration(Help, 30000);
+            helpPopup = new Popup { PlacementTarget = Help, Placement = PlacementMode.Bottom, VerticalOffset = 6,
+                StaysOpen = false, AllowsTransparency = true,
+                Child = HelpSurface(HelpBody()) };
+            Help.Click += (_, _) => { tip.IsOpen = false; helpPopup.IsOpen = true; };
+            Help.GotKeyboardFocus += (_, _) => { if (!helpPopup.IsOpen) tip.IsOpen = true; };
+            Help.LostKeyboardFocus += (_, _) => { tip.IsOpen = false; helpPopup.IsOpen = false; };
+            Help.PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) { tip.IsOpen = false; helpPopup.IsOpen = false; e.Handled = true; } };
+            Unloaded += (_, _) => { tip.IsOpen = false; helpPopup.IsOpen = false; };
+            top.Children.Add(Help);
             Changed = Dot(6, Sky400, Color.FromArgb(230, 56, 189, 248), 8);
             Changed.Margin = new Thickness(8, 0, 0, 0);
             Changed.Visibility = Visibility.Collapsed;
             Changed.ToolTip = "Changed from the profile default";
             top.Children.Add(Changed);
             left.Children.Add(top);
-            Hint = Para(hint ?? "", 12.5, warn ? Hex("#FFD230", 0.9) : White(0.5), 18.75);
-            Hint.Margin = new Thickness(0, 2, 0, 0);
-            if (string.IsNullOrEmpty(hint)) Hint.Visibility = Visibility.Collapsed;
-            left.Children.Add(Hint);
+            SetHint(hint, warn);
             Children.Add(left);
             control.VerticalAlignment = VerticalAlignment.Center;
             SetColumn(control, 1);
@@ -130,9 +166,27 @@ public static class U
         {
             Hint.Text = text ?? "";
             Hint.Foreground = warn ? Hex("#FFD230", 0.9) : White(0.5);
-            Hint.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+            Help.Foreground = warn ? Hex("#FFD230", .9) : White(.7);
+            Help.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+            AutomationProperties.SetHelpText(Help, Hint.Text);
         }
     }
+    // Both hover and click use the same rounded surface; no OS tooltip chrome.
+    static Border HelpSurface(FrameworkElement content)
+    {
+        var surface = new Border { CornerRadius = new CornerRadius(18), Padding = new Thickness(18, 16, 18, 16),
+            Margin = new Thickness(6), BorderThickness = new Thickness(1), Child = content,
+            Background = new LinearGradientBrush(Color.FromArgb(246, 30, 30, 39), Color.FromArgb(248, 17, 18, 24), 90),
+            BorderBrush = new LinearGradientBrush(Color.FromArgb(52, 255, 255, 255), Color.FromArgb(16, 255, 255, 255), 90),
+            Effect = new DropShadowEffect { Color = Colors.Black, Opacity = .28, BlurRadius = 14, ShadowDepth = 3 },
+            SnapsToDevicePixels = true };
+        TextOptions.SetTextRenderingMode(surface, TextRenderingMode.Grayscale);
+        return surface;
+    }
+    static readonly ControlTemplate HelpToolTipTemplate = (ControlTemplate)System.Windows.Markup.XamlReader.Parse(
+        "<ControlTemplate TargetType=\"ToolTip\" xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"><ContentPresenter /></ControlTemplate>");
+    static readonly ControlTemplate InfoTemplate = (ControlTemplate)System.Windows.Markup.XamlReader.Parse(
+        "<ControlTemplate TargetType=\"Button\" xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"><Border x:Name=\"Ring\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" CornerRadius=\"10\" BorderThickness=\"1\" BorderBrush=\"#66FFFFFF\" Background=\"#0AFFFFFF\"><ContentPresenter HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\" /></Border><ControlTemplate.Triggers><Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"Ring\" Property=\"Background\" Value=\"#24FFFFFF\" /></Trigger><Trigger Property=\"IsKeyboardFocused\" Value=\"True\"><Setter TargetName=\"Ring\" Property=\"BorderBrush\" Value=\"#FF8CBFFF\" /></Trigger></ControlTemplate.Triggers></ControlTemplate>");
 
     /// <summary>The Select of App.tsx: GlassSelect's w-64 column, its label sr-only, still with the column's gap-2 above the trigger.</summary>
     public static FrameworkElement SelectBox(Controls.GlassSelect s)

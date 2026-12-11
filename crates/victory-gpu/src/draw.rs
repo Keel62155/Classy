@@ -10,6 +10,40 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// Fast-table implementation adapted from larpcity/larp f2d29fea48a9, GPL-3.0-or-later.
+fn fast_heap_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FAST_HEAP_TABLES").is_ok_and(|v| v.trim() == "1"))
+}
+fn cached_heap_table(
+    cached: (u64, [usize; 2], u64),
+    recording: u64,
+    heaps: [usize; 2],
+) -> Option<u64> {
+    (cached.0 == recording && cached.1 == heaps && cached.2 != 0).then_some(cached.2)
+}
+#[cfg(test)]
+mod fast_heap_table_tests {
+    use super::*;
+    #[test]
+    fn a_hit_requires_the_same_recording_heaps_and_nonzero_address() {
+        assert_eq!(cached_heap_table((42, [1, 2], 256), 42, [1, 2]), Some(256));
+        assert_eq!(cached_heap_table((42, [1, 2], 256), 43, [1, 2]), None);
+        assert_eq!(cached_heap_table((42, [1, 2], 256), 42, [3, 2]), None);
+        assert_eq!(cached_heap_table((42, [1, 2], 0), 42, [1, 2]), None);
+    }
+    #[test]
+    fn binding_or_reset_invalidates_the_state_cache() {
+        let mut state = State::default();
+        state.heap_table.set((42, [1, 2], 256));
+        state.set_heaps(&[]);
+        assert_eq!(state.heap_table.get(), Default::default());
+        state.heap_table.set((42, [1, 2], 256));
+        state.reset(std::ptr::null_mut());
+        assert_eq!(state.heap_table.get(), Default::default());
+    }
+}
+
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
 /// and indirect dispatches whose group count is not known here.
 static DEFRAG_DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -678,6 +712,9 @@ pub(crate) struct State {
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
+    /// LarpCity early cache, scoped to the recording and heap binding.
+    heap_table: std::cell::Cell<(u64, [usize; 2], u64)>,
+
     graphics: Vec<Root>,
     compute: Vec<Root>,
     vertex: [VertexView; 32],
@@ -2054,6 +2091,7 @@ impl State {
         }
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
+        self.heap_table.set(Default::default());
         self.graphics.clear();
         self.compute.clear();
         self.vertex = Default::default();
@@ -2117,6 +2155,8 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        // Rebinding also invalidates a recycled title heap at the same address.
+        self.heap_table.set(Default::default());
         let was = std::mem::take(&mut self.heaps);
         for &h in heaps {
             if !h.is_null() {
@@ -3335,6 +3375,13 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+        // Adapted from LarpCity f2d29fea draw.rs heap_buffers (GPL-3.0-or-later).
+        // Do not bypass the first binding's retention or per-recording refresh.
+        let fast = fast_heap_tables();
+        let recording = list.recording_id();
+        if fast && let Some(gpu) = cached_heap_table(self.heap_table.get(), recording, self.heaps) {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3346,12 +3393,14 @@ impl State {
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
+            if fast { self.heap_table.set((recording, self.heaps, gpu)); }
             return Some(gpu);
         }
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
         }
+        if fast { self.heap_table.set((recording, self.heaps, gpu)); }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
         // frame (2026-11-24, run 11).

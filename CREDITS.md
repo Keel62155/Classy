@@ -62,3 +62,13 @@ commit `0ef7fcc46ce3454fa9e2535e34c59faba00e7260` (MIT). Original implementation
 is included under third_party/truekeys, with a documented Classy host adapter.
 Kenney Input Prompts artwork is CC0; both upstream notices accompany releases.
 The original Windows installer DLL is not substituted for a game DLL.
+
+## LarpCity 1.3.0 performance integration (local test candidate)
+
+Reused GPL-3.0-or-later implementations from larpcity/larp commit f2d29fea48a920b608c2e750d25ebfe06e0288c2: stack-first heap range storage; early heap-table lookup caching; bounded release-only reclamation; native per-adapter/driver/PIX cache identity; warm-manifest codec, atomic file writing and runtime-module identity. Classy adapts these to its own recording lifetimes, retirement gate, cache metadata and conservative sampler generation checks. Existing GPL and third-party attribution remains applicable. No private Whiplash implementation or game binary/data was imported.
+
+## Separate LarpCity runtime and Ignition configuration logic
+
+LarpCity 1.3.0 is a separate GPL-3.0-or-later runtime, revision `f2d29fea48a920b608c2e750d25ebfe06e0288c2`, from https://github.com/larpcity/larp. Corresponding source is supplied separately with dual-runtime exports. The runtime's authors retain their credits; Classy does not claim their engine work.
+
+Ignition 1.14.2, copyright (c) 2026 zro, revision `67b24eca7c5c661798c8427d475b1f6f19f7a753`, https://github.com/zro-zro-zro-zro/Ignition (MIT): reused its nonvisual `LarpSettings` option/preset definitions, read-only hardware checks, non-executing fork launch-script reader, and input environment mappings. Adapted INI/launch logic is identified in source. Full MIT notice: licenses/Ignition-MIT.txt. Ignition's visual design, artwork and application are not embedded or redistributed by Classy.

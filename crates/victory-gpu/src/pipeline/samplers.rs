@@ -48,6 +48,13 @@ const FILE: &str = "static-samplers.txt";
 type Words = [u32; 10];
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+static MANIFEST_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MANIFEST_STABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub(super) fn manifest_stamp() -> Option<u64> {
+    use std::sync::atomic::Ordering;
+    (on() && MANIFEST_STABLE.load(Ordering::Acquire)).then(|| MANIFEST_GENERATION.load(Ordering::Acquire))
+}
+
 
 /// Those made so far in this process, for [`know`]'s quick answer.
 static SEEN: RwLock<Option<HashSet<Words>>> = RwLock::new(None);
@@ -176,6 +183,7 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
     let mut file = open_alone();
+    if file.is_none() {MANIFEST_STABLE.store(false,std::sync::atomic::Ordering::Release);}
     let mut listed = String::new();
     if let Some(file) = &mut file {
         let _ = file.read_to_string(&mut listed);
@@ -194,10 +202,11 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
             added.push('\n');
         }
     }
+    if !new.is_empty() {MANIFEST_GENERATION.fetch_add(1,std::sync::atomic::Ordering::AcqRel);}
     for w in &new {
         match root_with(device, w) {
             Ok(root) => made.kept.push(root),
-            Err(e) => tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused"),
+            Err(e) => {MANIFEST_STABLE.store(false,std::sync::atomic::Ordering::Release);tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused");},
         }
     }
     if let Some(file) = &mut file
@@ -207,6 +216,7 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
             added.insert(0, '\n');
         }
         if let Err(e) = file.seek(SeekFrom::End(0)).and_then(|_| file.write_all(added.as_bytes())) {
+            MANIFEST_STABLE.store(false,std::sync::atomic::Ordering::Release);
             tracing::warn!(error = %e, "the list of static samplers was not written");
         }
     }

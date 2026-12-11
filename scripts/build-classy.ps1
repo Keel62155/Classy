@@ -56,9 +56,15 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $Out) { $Out = Join-Path $root 'dist\Classy' }
 $Out = [IO.Path]::GetFullPath($Out)
-if (-not $TrainerSource) { $TrainerSource = Join-Path $root 'trainer\VIctoryTrainer' }
+if (-not $TrainerSource) {
+    $updatedTrainer = Join-Path $root 'trainer\VIctoryTrainer-2.2.0'
+    $TrainerSource = if (Test-Path -LiteralPath (Join-Path $updatedTrainer 'CMakeLists.txt')) { $updatedTrainer } else { Join-Path $root 'trainer\VIctoryTrainer' }
+}
 $TrainerSource = [IO.Path]::GetFullPath($TrainerSource)
-if (-not $TrainerDeps) { $TrainerDeps = Join-Path $root 'third_party' }
+if (-not $TrainerDeps) {
+    $trainerVendoredDeps = Join-Path $TrainerSource 'third_party'
+    $TrainerDeps = if (Test-Path -LiteralPath (Join-Path $trainerVendoredDeps 'imgui\imgui.cpp')) { $trainerVendoredDeps } else { Join-Path $root 'third_party' }
+}
 $work = Join-Path $root 'target\classy-build'  # target\ is git-ignored
 $project = Join-Path $root 'launcher\src\Classy\Classy.csproj'
 (Get-Process -Id $PID).PriorityClass = $Priority
@@ -133,9 +139,13 @@ if (-not (Test-Path -LiteralPath $victory)) { throw "victory.exe not found at $v
 
 # ------------------------------------------------------------------ TrueKeys 0.2.1 (original MIT source + host adapter)
 Step 'TrueKeys 0.2.1 runtime and contextual icon library'
-Invoke-Tool 'python' @((Join-Path $root 'scripts\prepare-truekeys.py'))
-$truekeysRoot = Join-Path $root 'third_party\truekeys'
+$adapterRoot = if (Test-Path -LiteralPath (Join-Path $TrainerSource 'compat\classy\scripts\prepare-truekeys.py')) { Join-Path $TrainerSource 'compat\classy' } else { $root }
+Invoke-Tool 'python' @((Join-Path $adapterRoot 'scripts\prepare-truekeys.py'))
+$truekeysRoot = Join-Path $adapterRoot 'third_party\truekeys'
 $truekeysTarget = Join-Path $work 'truekeys'
+if (-not $KeepPaths -and $adapterRoot -ne $root) {
+    $env:CARGO_ENCODED_RUSTFLAGS += [char]0x1f + "--remap-path-prefix=$TrainerSource=VIctoryTrainer"
+}
 Invoke-Tool 'cargo' @('build', '--release', '--locked', '--manifest-path', (Join-Path $truekeysRoot 'Cargo.toml'),
     '--target-dir', $truekeysTarget, '-p', 'truekeys-runtime', '--jobs', "$Jobs")
 
@@ -166,11 +176,11 @@ if ($TrainerDeps -eq 'download') {
 }
 Invoke-Tool 'cmake' $configure
 $targets = @('shvi_core', 'trainer', 'victory_density')
-if ($TrainerTests) { $targets += 'shvi_trainer_tests' }
+if ($TrainerTests) { $targets += @('shvi_trainer_tests', 'shvi_world_editor_tests', 'shvi_tests', 'shvi_title_finder_tests') }
 Invoke-Tool 'cmake' (@('--build', $tb, '--config', 'Release', '--target') + $targets + @('--', "/m:$Jobs", '/p:CL_MPCount=1', '/nologo', '/v:minimal'))
 if ($TrainerTests) {
     Step 'trainer unit tests'
-    Invoke-Tool 'ctest' @('--test-dir', $tb, '-C', 'Release', '-R', '^trainer_logic$', '--output-on-failure')
+    Invoke-Tool 'ctest' @('--test-dir', $tb, '-C', 'Release', '-R', '^(trainer_logic|world_editor|shvi_tests|title_finder_compat)$', '--output-on-failure')
 }
 
 # ------------------------------------------------------------------ stage
@@ -217,6 +227,7 @@ $files = [ordered]@{
     'VIctoryTrainer\licenses\Zycore-LICENSE.txt'       = Join-Path $deps.zycore 'LICENSE'
 }
 foreach ($name in $files.Keys) { Copy-Into $files[$name] (Join-Path $Out $name) }
+Invoke-Tool 'python' @((Join-Path $root 'scripts\set-release-version.py'), (Join-Path $Out 'victory.exe'), '--version', $version)
 Get-ChildItem -LiteralPath (Join-Path $publish 'shaders') -Recurse -File | ForEach-Object {
     Copy-Into $_.FullName (Join-Path $Out ('shaders\' + $_.FullName.Substring((Join-Path $publish 'shaders').Length + 1)))
 }
@@ -261,7 +272,7 @@ Set-Content -LiteralPath $info -Value $lines -Encoding ASCII
 if (-not $NoZip) {
     # Flat payload, including all legally required notices. INSTALL.cmd restores
     # the runtime's directory layout locally; no existing profile is replaced.
-    $zip = Join-Path (Split-Path $Out -Parent) "Classy $version.zip"
+    $zip = Join-Path (Split-Path $Out -Parent) "Classy-$version.zip"
     $flat = Join-Path $work 'flat-package'
     if (Test-Path -LiteralPath $flat) { Clear-BuildDirectory $flat }
     New-Item -ItemType Directory -Force $flat | Out-Null
@@ -270,6 +281,21 @@ if (-not $NoZip) {
     $releaseFiles += @(Get-ChildItem -LiteralPath (Join-Path $publish 'shaders') -Recurse -File | ForEach-Object {
         [pscustomobject]@{ FullName = $_.FullName; Relative = 'shaders\' + $_.FullName.Substring((Join-Path $publish 'shaders').Length + 1) }
     })
+    # Runtime notices are required even when source is supplied separately.
+    # Keep one complete legal bundle instead of many top-level notice files.
+    $notices = @($releaseFiles | Where-Object { $_.Relative -match '(?i)(license|notice|credits)' })
+    $legalText = "Classy - combined licenses and attribution`r`nOriginal notice paths identify the sections below.`r`n"
+    foreach ($notice in $notices) {
+        $legalText += "`r`n========== $($notice.Relative) ==========`r`n"
+        $legalText += [IO.File]::ReadAllText($notice.FullName) + "`r`n"
+    }
+    $bundle = Join-Path $work 'LICENSES.txt'
+    [IO.File]::WriteAllText($bundle, $legalText, [Text.UTF8Encoding]::new($false))
+    $releaseFiles = @($releaseFiles | Where-Object {
+        $_.Relative -notmatch '(?i)(license|notice|credits)' -and
+        $_.Relative -notin @('Get-AMD-FSR.cmd', 'Get-NVIDIA-DLSS.cmd')
+    })
+    $releaseFiles += [pscustomobject]@{ FullName = $bundle; Relative = 'LICENSES.txt' }
     foreach ($file in $releaseFiles) {
         $rel = $file.Relative
         if ($rel -eq 'BUILD-INFO.txt') { continue }

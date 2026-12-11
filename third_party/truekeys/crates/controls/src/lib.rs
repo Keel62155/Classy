@@ -1497,7 +1497,8 @@ mod game {
 
     /// The per-frame step: keys, state, actions, mouse.
     fn tick(k: &mut Controls) {
-        if host::hooks::controller_active() {
+        let trainer_capture=host::os::trainer_input_captured();
+        if trainer_capture || host::hooks::controller_active() {
             hooks::publish(&[]);
             hooks::set_pad(0, 0.0, 0.0, None);
             hooks::set_right_stick(None);
@@ -1507,7 +1508,7 @@ mod game {
             }
             hooks::set_suppress(0);
             hooks::set_take_keys(false);
-            hooks::set_drop_host_pad(false);
+            hooks::set_drop_host_pad(trainer_capture);
             camera::take();
             return;
         }

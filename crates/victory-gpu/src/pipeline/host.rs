@@ -1946,7 +1946,7 @@ mod tests {
         assert_eq!(blobs::MADE.load(Ordering::Relaxed), made + 1);
         assert_eq!(&std::fs::read(&path).unwrap()[..8], &good[..8]);
         let before = blobs::MADE.load(Ordering::Relaxed) + blobs::LOADED.load(Ordering::Relaxed);
-        let (pso, passed, cached) = blobs::unless_on_disk(true, || {
+        let (pso, passed, cached, _described) = blobs::unless_on_disk(true, || {
             mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &key)
         });
         assert!(pso.is_err() && passed && cached);

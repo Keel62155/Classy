@@ -123,6 +123,7 @@ class RuntimeSetting
 
 class Cfg
 {
+    public string Runtime = "classy", LarpRoot = "", LarpEnvOverrides = "";
     public string Exe = "", Preset = "Performance", Console = "", Res = "", FrameGen = "off", Lang = "en", Prompts = "auto", Display = "borderless";
     public string EnvOverrides = "", Output = "", Internal = "", Dlss = "";
     public string GraphicsOverrides = "";
@@ -172,6 +173,9 @@ class Cfg
             Func<string, int, int> I = (k, def) => { try { return d.ContainsKey(k) && d[k] != null ? Convert.ToInt32(d[k], CultureInfo.InvariantCulture) : def; } catch { return def; } };
             Func<string, bool> B = k => { try { return d.ContainsKey(k) && d[k] != null && Convert.ToBoolean(d[k], CultureInfo.InvariantCulture); } catch { return false; } };
             c.EnvOverrides = S("EnvOverrides", "");
+            c.Runtime = S("Runtime", "classy") == "larpcity" ? "larpcity" : "classy";
+            c.LarpRoot = S("LarpRoot", "");
+            c.LarpEnvOverrides = S("LarpEnvOverrides", "");
             c.SkipIntro = B("SkipIntro");
             c.GraphicsOverrides = S("GraphicsOverrides", "");
             c.ZroxExe = S("ZroxExe", "");
@@ -218,6 +222,7 @@ class Cfg
         {
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(file));
             var d = new Dictionary<string, object> {
+                { "Runtime", Runtime }, { "LarpRoot", LarpRoot }, { "LarpEnvOverrides", LarpEnvOverrides },
                 { "Exe", Exe }, { "Preset", Preset }, { "Console", Console }, { "Res", Res }, { "Fps", Fps }, { "FrameGen", FrameGen },
                 { "Preload", Preload }, { "GameFps", GameFps }, { "NoDlss", NoDlss }, { "Lang", Lang }, { "Prompts", Prompts }, { "Display", Display }, { "EnvOverrides", EnvOverrides },
                 { "Output", Output }, { "Internal", Internal }, { "Dlss", Dlss }, { "FgMultiplier", FgMultiplier }, { "MfgMultiplier", MfgMultiplier },

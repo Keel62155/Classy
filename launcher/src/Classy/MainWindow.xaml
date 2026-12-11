@@ -1,7 +1,7 @@
 <Window x:Class="Classy.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Classy" Icon="Assets/Classy.ico" Width="1120" Height="680" ResizeMode="CanMinimize" WindowStyle="None" AllowsTransparency="True"
+        Title="Classy 2.0.0 — Compatibility Preview" Icon="Assets/Classy.ico" Width="1120" Height="680" ResizeMode="CanMinimize" WindowStyle="None" AllowsTransparency="True"
         Background="Transparent" UseLayoutRounding="True" TextOptions.TextFormattingMode="Ideal" WindowStartupLocation="CenterScreen"
         FontFamily="Segoe UI Variable Text, Segoe UI" Foreground="#F4F5F8">
     <Grid x:Name="Root" Background="#09090D" />

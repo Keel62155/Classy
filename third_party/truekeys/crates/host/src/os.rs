@@ -267,3 +267,19 @@ pub fn api() -> Option<&'static Api> {
     }
     *g
 }
+
+// ScriptHook VI ABI 1.10 input lease. No dependency on a second loader.
+// An expired lease is ignored even if a plugin faults before releasing it.
+pub fn trainer_input_captured() -> bool {
+    static PROP: Lazy = Lazy::new("user32.dll", "GetPropW");
+    static CLOCK: Lazy = Lazy::new("kernel32.dll", "GetTickCount64");
+    let (prop,clock)=(PROP.get(),CLOCK.get());
+    let Some(window)=focused_window() else {return false;};
+    if prop==0||clock==0{return false;}
+    const NAME: &[u16]=&[86,73,99,116,111,114,121,84,114,97,105,110,101,114,46,73,110,112,117,116,67,97,112,116,117,114,101,85,110,116,105,108,0];
+    unsafe {
+        let until=core::mem::transmute::<usize,extern "system" fn(Hwnd,*const u16)->usize>(prop)(window,NAME.as_ptr()) as u64;
+        let now=core::mem::transmute::<usize,extern "system" fn()->u64>(clock)();
+        until>now && until-now<=250
+    }
+}

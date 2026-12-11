@@ -1,50 +1,77 @@
-# Classy 1.0.1 TrueKeys handoff
+# Classy 2.0.0 — release handoff
 
-Work is isolated on codex/truekeys-0.2.1 from Classy ce7b2ef. No push.
-See TRUEKEYS-VERIFICATION.md for evidence and manual testing limitations.
-The original latest main icon, Liquid Glass UI and VIctoryTrainer are retained.
+Status: COMPATIBILITY PREVIEW. No new feature work or graphics tuning in this
+packaging session. Versions: Classy 2.0.0, VIctoryTrainer 2.2.0, LarpCity 1.3.0.
+All original installations, private profiles, saves and caches are preserved.
+Nothing has been pushed or published.
 
-User is doing manual testing. Do not take over their PC or launch gameplay.
-Retest startup Space after installing the neutral-input cadence correction.
-If still blocked, collect truekeys-run logs and inspect the first pad-writer
-frame step and keyboard table; labels alone do not demonstrate controls work.
-Preserve the original TrueKeys implementations rather than adding a second
-keyboard-to-pad mapping as a workaround.
+## Source and runtime provenance
 
-Use BUILD.cmd -Jobs 6 for release and packaging. Requires Rust, .NET 10, VS C++,
-CMake and Python/Pillow. Source includes compressed authored glyphs restored
-by prepare-truekeys.py. No game binaries are necessary to compile.
+The personal Classy development branch retains all prior optimizations and the
+Liquid Glass/TrueKeys UI work. The original Classy runtime code is reused from
+its existing release checkpoint; only staged Windows version resources and
+release build-label defaults change. Source and original binary provenance are
+recorded in the source manifest. No renderer optimizations were added here.
 
-No rendering changes were made. Keep exactly six shader-warming workers.
+LarpCity source is f2d29fea48a920b608c2e750d25ebfe06e0288c2, GPL-3.0-or-later.
+The distributed executable is the unmodified official binary, SHA256
+486050ec3b81a4688138f298db549116249ffe67e558eeb55b51638903c4115c.
+The private working copy remains unchanged (b062b686d7d050ba6ac6aa9e18e66ea327a14cc7d04946e887cde2df8e061d14).
+Its non-resource sections match the official executable. Ignition's additional
+game-logo/version resources are not distributed. All 243 replacement shader
+files match the working installation, including wide-heap variants and binding
+sidecars; the corresponding HLSL/build sources are supplied.
 
-Final checks: corrected release built; launcher selftest ALL PASS; trainer 1/1;
-Classy input 36 passed / 1 ignored; TrueKeys 49+23 passed; policy 1754 files OK.
-Flat ZIP inspection, hashes and two installs with preservation passed. No
-manual Space retest yet. Launcher opened with isolated test profile, game closed.
-See SOURCE-PROVENANCE.json and TRUEKEYS-VERIFICATION.md.
+VIctoryTrainer retains the existing 2.2.0 feature implementation. Its GPL Chiev
+mapped-title finder is pinned at ca5e0c60e2a2ee3368190346849e3eda0518d105.
+The original hosted entry and LarpCity mods-folder entry share a process-wide
+startup claim. Native tables, settings and plugins are in an independent
+profile. The pre-interpreter resource bridge, owner checks and fault quarantine
+are unchanged. Trainer mode suppresses the competing VISE xinput bootstrap for
+that child only. Ordinary Play retains native Larp input; TrueKeys is used with
+the original Classy runtime. Native Larp settings use F10; trainer uses F4.
 
-## Follow-up startup control handoff
-The user confirmed the first cadence-only fix did NOT work. Do not call it fixed.
-Replaced reliance on the dormant game pad-writer step with an explicit GameInput
-handoff and host keyboard snapshot. Both latest/history reads are covered;
-callbacks run outside the HLE reading lock, on the calling title thread.
-New DLL export truekeys_classy_frame is required. The first live step logs
-"FRAME Classy input handoff running (keyboard snapshot received)".
-Tests: 36 Classy input passed /1 ignored; 73 TrueKeys tests passed, including
-host Space press/release and reading-callback coverage. User will test gameplay.
-Preserve renderer, original installs and saves; do not control the user's PC.
+## Verified before final packaging
 
-## Successful Space test / memory blocker
-Space acceptance verified in-game with Mouse1 acceptance temporarily disabled:
-held Space -> original key:Enter alias -> FRONTEND_ACCEPT -> loading screen.
-Corrected external diagnostic harness OPHANIM_* names to CLASSY_*. Shipping
-launcher already used the correct names. The live-input test API accepts Space.
-Mouse1 binding restored. World loads twice crossed the 1.5 GiB physical-RAM
-threshold (last 945 MiB), so further gameplay testing STOPPED. Do not repeat
-memory-exhausting launches without additional headroom or a separately justified
-memory fix. Full world controls, physical pad and DLSS combinations unverified.
-User requested release filename and metadata 1.0.1; original 1.0.2 files retained.
+MSVC release and all 42 CTests passed after the version-only trainer rebuild.
+Classy 2.0.0 release publish, 343 Larp configuration/selftests and original
+launcher selftests passed. Trainer installer scratch checks passed, including
+backup, idempotence, settings preservation, hash/tamper/traversal refusal,
+separate Larp profile and unchanged runtime/options/game sentinel files.
 
-Final 1.0.1 packaging: launcher file version 1.0.1.0; selftest ALL PASS; trainer
-CTest passed; policy 1754 files OK. Fresh extraction and two installs passed,
-including preservation of edited bindings. No push or remote modifications.
+An actual guarded LarpCity startup loaded both trainer plugins, bound 6827
+native handlers with zero ID mismatches/out-of-image handlers, and installed the
+pre-interpreter resource callback. The trainer reached readiness (279 features,
+273 available). This was not a completed interactive gameplay test.
+
+## Still unverified
+
+F4 visual opening under LarpCity, actual vehicle/NPC/object spawning, freecam,
+world editing and closed-menu FPS overhead remain unverified. The previous live
+run stopped at 1492.3 MiB physical headroom (1536 MiB safety floor), private commit
+14904.4 MiB and working set 10405.6 MiB. This was a deliberate guard stop, not a
+proven trainer crash/leak. Do not repeat memory-starved runs or claim new FPS,
+FG-retention or visual correctness results from menus/loading screens.
+
+Current free RAM during packaging is roughly 14 GiB and fluctuates; this has not
+provided the margin of the earlier successful controlled runs. Further gameplay
+certification is deferred. Keep the compatibility-preview label.
+
+## Packaging and next action
+
+All compiled archives are flat, with one-click installers restoring runtime
+subdirectories. Settings, saves and caches are never part of the distribution;
+updates preserve them and back up replaced files. Complete source accompanies
+the GPL components. Required notices cover GPL, MIT, CC BY, TrueKeys, VISE,
+Z-ROX, NVIDIA, AMD, Microsoft runtime libraries and .NET. No debug DLLs, private
+dependencies, game assets or the two unconfirmed optional catalogs are bundled.
+The user's existing personal trainer/catalogs are untouched.
+
+Use BUILD-RELEASE.cmd for both-runtime builds with an official LarpCity FULL
+archive and Streamline SDK directory. Compiler jobs and shader warming are
+limited to six. Source exports contain no Git metadata and are buildable without
+it. The final verification report records ZIP checks, dependencies, version
+metadata, privacy scans and clean-install/update tests. Leave the latest
+separate release launcher open with the game closed. The next development task,
+only after packaging, is guarded interactive trainer validation with adequate
+RAM, followed by matched trainer-off/closed-menu A/B tests.

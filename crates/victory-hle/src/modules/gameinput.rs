@@ -83,6 +83,9 @@ pub fn truekeys_active() -> bool {
     TRUEKEYS.load(Ordering::Relaxed) != 0
 }
 /// The callback DLL stays loaded until process exit.
+/// # Safety
+/// Both callbacks must have the declared ABI and remain loaded for the process
+/// lifetime; the frame callback may read only its live 256-byte key snapshot.
 pub unsafe fn use_truekeys(callback: unsafe extern "system" fn(u32), frame: unsafe extern "system" fn(*const u8)) {
     TRUEKEYS_FRAME.store(frame as usize, Ordering::Release);
     TRUEKEYS.store(callback as usize, Ordering::Release);
@@ -895,10 +898,10 @@ fn truekeys_input_step(hub: &Hub) {
         let mut keys = [0u8; 256];
         {
             let state = hub.state();
-            if let Some(reading) = state.slots[KEYBOARD].history.back() {
-                if let Value::Keys(held) = &reading.value {
-                    for key in held { keys[usize::from(key.virtual_key)] = 0x80; }
-                }
+            if let Some(reading) = state.slots[KEYBOARD].history.back()
+                && let Value::Keys(held) = &reading.value
+            {
+                for key in held { keys[usize::from(key.virtual_key)] = 0x80; }
             }
         }
         // SAFETY: adapter stays loaded; the 256-byte snapshot is valid throughout the call.
@@ -2510,8 +2513,20 @@ mod truekeys_arbitration_tests {
     }
     #[test]
     fn external_actions_suppress_fake_pad_and_report_physical_device() {
-        // Run serially with other input tests: activation is process-global,
-        // matching the host's lifetime-long plugin ownership.
+        // The callback owns process-global state. Isolate it from the other
+        // fake Hub tests, which legitimately present keys other than Space.
+        // A callback assertion is non-unwinding, so a shared parallel process
+        // would abort the entire harness instead of reporting this test.
+        const CHILD: &str = "CLASSY_TRUEKEYS_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::gameinput::truekeys_arbitration_tests::external_actions_suppress_fake_pad_and_report_physical_device", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated TrueKeys arbitration test failed: {status}");
+            return;
+        }
         unsafe {
             use_truekeys(device, frame);
         }

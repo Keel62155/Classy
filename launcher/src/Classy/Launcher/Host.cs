@@ -13,7 +13,7 @@ namespace Classy.Launcher;
 /// (launcher.json), the hardware, the game search, Play, the session stats and the report. The window
 /// only shows this and calls it; nothing here is drawn.
 /// </summary>
-sealed class Host
+sealed partial class Host
 {
     public Cfg Cfg;
     public Hw Hw;
@@ -125,7 +125,16 @@ sealed class Host
     {
         if (Quiet) { Say("A folder picker would open here."); return; }
         var d = new OpenFileDialog { Title = Str.Tr("pick_title"), Filter = "game_scarlett_master.exe|game_scarlett_master.exe|*.exe|*.exe" };
-        if (d.ShowDialog(owner) == true) { Cfg.Exe = d.FileName; State = "found"; Save(); Raise(); }
+        if (d.ShowDialog(owner) == true)
+        {
+            Cfg.Exe = d.FileName;
+            if (IsLarp)
+            {
+                Directory.CreateDirectory(Larp.Root);
+                File.WriteAllText(Path.Combine(Larp.Root, "game-dir.txt"), Path.GetDirectoryName(d.FileName)!, new UTF8Encoding(false));
+            }
+            State = "found"; Save(); Raise();
+        }
     }
 
     public void Start(string[] args)
@@ -142,6 +151,7 @@ sealed class Host
     /// <summary>Starts the game; completes true once the game's window is up, false when the start failed (said why).</summary>
     public async Task<bool> Play(System.Windows.Window owner, bool withTrainer)
     {
+        if (IsLarp) return await PlayLarp(owner, withTrainer);
         if (Quiet)
         {
             // Scripted checks start nothing: the launch is stood in for (CLASSY_TEST_LAUNCH = fail, or a time in ms).

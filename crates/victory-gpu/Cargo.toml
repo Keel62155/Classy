@@ -37,6 +37,7 @@ windows = { workspace = true, features = [
     # The GPU share of `VICTORY_CAPTION_STATS`: the kernel's graphics statistics
     # (`D3DKMTQueryStatistics`, `src/host/caption.rs`, from Whiplash).
     "Wdk_Graphics_Direct3D",
+    "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D12",

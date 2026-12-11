@@ -385,28 +385,114 @@ fn clip_to(address: usize, len: usize, start: usize, end: usize) -> Option<(usiz
     (lo < hi).then(|| (lo, hi - lo))
 }
 
-/// `[address, address + len)` without the parts in `cards` (sorted, as
-/// [`cards_own`] keeps them): the runs that may be copied.
-fn outside(address: usize, len: usize, cards: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let end = address + len;
-    let mut runs = Vec::new();
-    let mut at = address;
-    for &(a, b) in cards {
-        if b <= at || a >= end {
+// Reused from larpcity/larp f2d29fea48a920b608c2e750d25ebfe06e0288c2,
+// heapfeed.rs OutsidePieces, GPL-3.0-or-later. Length API retained for Classy.
+const OUTSIDE_INLINE: usize = 4;
+
+/// Stack-first storage for the disjoint pieces returned by [`outside`].
+/// Typical announcements fit four pieces without allocating under `FEED`.
+/// Larger exclusion lists spill safely; callers define GPU-owned ranges.
+struct OutsidePieces {
+    inline: [(usize, usize); OUTSIDE_INLINE],
+    inline_len: usize,
+    spilled: Vec<(usize, usize)>,
+}
+
+impl OutsidePieces {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [(0, 0); OUTSIDE_INLINE],
+            inline_len: 0,
+            spilled: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, piece: (usize, usize)) {
+        if self.inline_len < OUTSIDE_INLINE {
+            self.inline[self.inline_len] = piece;
+            self.inline_len += 1;
+        } else {
+            self.spilled.push(piece);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
+        self.inline[..self.inline_len]
+            .iter()
+            .chain(self.spilled.iter())
+    }
+}
+
+struct OutsideIntoIter {
+    inline: [(usize, usize); OUTSIDE_INLINE],
+    inline_idx: usize,
+    inline_len: usize,
+    spilled: std::vec::IntoIter<(usize, usize)>,
+}
+
+impl Iterator for OutsideIntoIter {
+    type Item = (usize, usize);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.inline_idx < self.inline_len {
+            let item = self.inline[self.inline_idx];
+            self.inline_idx += 1;
+            Some(item)
+        } else {
+            self.spilled.next()
+        }
+    }
+}
+
+impl IntoIterator for OutsidePieces {
+    type Item = (usize, usize);
+    type IntoIter = OutsideIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        OutsideIntoIter {
+            inline: self.inline,
+            inline_idx: 0,
+            inline_len: self.inline_len,
+            spilled: self.spilled.into_iter(),
+        }
+    }
+}
+
+/// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
+fn outside(from: usize, len: usize, skip: &[(usize, usize)]) -> OutsidePieces {
+    let to = from.saturating_add(len);
+    let mut out = OutsidePieces::new();
+    if from >= to {
+        return out;
+    }
+    if skip.is_empty() || to <= skip[0].0 || from >= skip[skip.len() - 1].1 {
+        out.push((from, to - from));
+        return out;
+    }
+    let mut at = from;
+    for &(a, b) in skip {
+        if b <= at {
             continue;
         }
+        if a >= to {
+            break;
+        }
         if a > at {
-            runs.push((at, a - at));
+            out.push((at, a - at));
         }
         at = at.max(b);
-        if at >= end {
+        if at >= to {
             break;
         }
     }
-    if at < end {
-        runs.push((at, end - at));
+    if at < to {
+        out.push((at, to - at));
     }
-    runs
+    out
 }
 
 impl Feed {
@@ -823,13 +909,129 @@ mod tests {
     #[test]
     fn the_cards_own_ranges_are_never_copied_to() {
         let cards = [(100, 200), (300, 400)];
-        assert_eq!(outside(0, 50, &cards), vec![(0, 50)]);
-        assert_eq!(outside(150, 10, &cards), vec![]);
-        assert_eq!(outside(50, 100, &cards), vec![(50, 50)]);
-        assert_eq!(outside(150, 200, &cards), vec![(200, 100)]);
-        assert_eq!(outside(0, 500, &cards), vec![(0, 100), (200, 100), (400, 100)]);
-        assert_eq!(outside(400, 10, &cards), vec![(400, 10)]);
-        assert_eq!(outside(399, 2, &cards), vec![(400, 1)]);
+        assert_eq!(outside(0, 50, &cards).into_iter().collect::<Vec<_>>(), vec![(0, 50)]);
+        assert_eq!(outside(150, 10, &cards).into_iter().collect::<Vec<_>>(), vec![]);
+        assert_eq!(outside(50, 100, &cards).into_iter().collect::<Vec<_>>(), vec![(50, 50)]);
+        assert_eq!(outside(150, 200, &cards).into_iter().collect::<Vec<_>>(), vec![(200, 100)]);
+        assert_eq!(outside(0, 500, &cards).into_iter().collect::<Vec<_>>(), vec![(0, 100), (200, 100), (400, 100)]);
+        assert_eq!(outside(400, 10, &cards).into_iter().collect::<Vec<_>>(), vec![(400, 10)]);
+        assert_eq!(outside(399, 2, &cards).into_iter().collect::<Vec<_>>(), vec![(400, 1)]);
+    }
+
+    fn allocating_outside(
+        address: usize,
+        len: usize,
+        cards: &[(usize, usize)],
+    ) -> Vec<(usize, usize)> {
+        let end = address.saturating_add(len);
+        let mut runs = Vec::new();
+        let mut at = address;
+        for &(a, b) in cards {
+            if b <= at || a >= end {
+                continue;
+            }
+            if a > at {
+                runs.push((at, a - at));
+            }
+            at = at.max(b);
+            if at >= end {
+                break;
+            }
+        }
+        if at < end {
+            runs.push((at, end - at));
+        }
+        runs
+    }
+
+    #[test]
+    fn stack_ranges_match_the_previous_feed_and_spill_without_losing_bytes() {
+        for cards in [
+            vec![],
+            vec![(100, 200), (300, 400)],
+            vec![
+                (10, 20),
+                (30, 40),
+                (50, 60),
+                (70, 80),
+                (90, 100),
+                (110, 120),
+            ],
+        ] {
+            for address in (0..450).step_by(7) {
+                for len in (0..550).step_by(11) {
+                    let got = outside(address, len, &cards);
+                    assert_eq!(
+                        got.iter().copied().collect::<Vec<_>>(),
+                        allocating_outside(address, len, &cards)
+                    );
+                    assert_eq!(
+                        got.into_iter().collect::<Vec<_>>(),
+                        allocating_outside(address, len, &cards)
+                    );
+                }
+            }
+        }
+        assert!(
+            outside(0, 500, &[(100, 200), (300, 400)])
+                .spilled
+                .is_empty()
+        );
+        assert!(
+            !outside(
+                0,
+                150,
+                &[
+                    (10, 20),
+                    (30, 40),
+                    (50, 60),
+                    (70, 80),
+                    (90, 100),
+                    (110, 120)
+                ]
+            )
+            .spilled
+            .is_empty()
+        );
+        assert_eq!(
+            outside(usize::MAX - 4, 10, &[])
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![(usize::MAX - 4, 4)]
+        );
+    }
+
+    #[test]
+    #[ignore = "explicit synthetic CPU benchmark, not a gameplay FPS result"]
+    fn bench_heap_announcement_ranges() {
+        use std::{hint::black_box, time::Instant};
+        let cards = [(100, 200), (300, 400)];
+        let inputs = [(0, 80), (120, 40), (250, 100), (0, 500)];
+        let n = 2_000_000;
+        let mut sums = [0usize; 2];
+        let before = Instant::now();
+        for i in 0..n {
+            let (at, len) = inputs[i % 4];
+            for (_, len) in allocating_outside(black_box(at), black_box(len), black_box(&cards)) {
+                sums[0] += black_box(len);
+            }
+        }
+        let old = before.elapsed();
+        let before = Instant::now();
+        for i in 0..n {
+            let (at, len) = inputs[i % 4];
+            for (_, len) in outside(black_box(at), black_box(len), black_box(&cards)) {
+                sums[1] += black_box(len);
+            }
+        }
+        let new = before.elapsed();
+        assert_eq!(sums[0], sums[1]);
+        println!(
+            "SYNTHETIC {n} heap announcements: allocating {:.3} ms; stack-first {:.3} ms; {:.2}x",
+            old.as_secs_f64() * 1000.0,
+            new.as_secs_f64() * 1000.0,
+            old.as_secs_f64() / new.as_secs_f64()
+        );
     }
 
     #[test]

@@ -1,0 +1,31 @@
+# Opt-in native LARP_INPUT_SCRIPT. Use only a copied, restored indoor save.
+# Identical controller-only input in both launchers. Capture process age 100-160s.
+15s press A 600
+30s press A 600
+45s press A 600
+60s press A 600
+# Identical contextual cancel tap; prompt mappings can vary by input layout.
+75s press B 600
+# Small, balanced camera sweeps prevent the interaction/idle camera taking over.
+90s stick r 0.3 0
+92s stick r -0.3 0
+94s stick r 0 0
+100s stick r 0.3 0
+102s stick r -0.3 0
+104s stick r 0 0
+110s stick r 0.3 0
+112s stick r -0.3 0
+114s stick r 0 0
+120s stick r 0.3 0
+122s stick r -0.3 0
+124s stick r 0 0
+130s stick r 0.3 0
+132s stick r -0.3 0
+134s stick r 0 0
+140s stick r 0.3 0
+142s stick r -0.3 0
+144s stick r 0 0
+150s stick r 0.3 0
+152s stick r -0.3 0
+154s stick r 0 0
+160s stick r 0 0

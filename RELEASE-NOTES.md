@@ -1,59 +1,46 @@
-# Classy 1.0.1 — TrueKeys rebuild
+# Classy 2.0.0 — Compatibility Preview
 
-- Integrates TrueKeys **0.2.1** from its original MIT-licensed source, including
-  native keyboard actions, raw mouse camera, menus and contextual keycaps.
-- Fixes startup input by running the original TrueKeys control step from Classy's
-  title-facing input reads and passing its actual keyboard snapshot. Space was
-  verified in-game with mouse acceptance isolated.
-- Suppresses Classy's former keyboard-to-pad mapping and prompt replacement
-  while TrueKeys is active, keeping real controller devices available.
-- Adds an Edit TrueKeys bindings button using the existing native Glass style.
-- Preserves latest main's native Liquid Glass UI, Classy icon, renderer settings,
-  performance optimizations and VIctoryTrainer compatibility.
-- Builds TrueKeys automatically with BUILD.cmd and includes its configuration,
-  generated icons and upstream licenses.
-- Packages every runtime payload at the ZIP root; INSTALL.cmd verifies payload
-  hashes and restores required subdirectories, preserving profiles and bindings.
+Bundled versions: Classy 2.0.0; VIctoryTrainer 2.2.0; LarpCity 1.3.0
+(f2d29fea48a920b608c2e750d25ebfe06e0288c2).
 
-TrueKeys startup is limited to its supported retail build. A separately installed
-TrueKeys game-DLL stand-in must be removed before using this integrated runtime.
-Only the local integration's verification report establishes what was tested;
-no performance or full gameplay compatibility claim is implied by compilation.
+Includes the Liquid Glass dual-runtime launcher, all 101 Ignition graphics
+settings and exact presets, contextual help, technical labels, separate runtime
+configuration/overrides, native DLSS/FSR/FG controls, auto minimize/restore,
+monitoring, memory guards and existing original-runtime TrueKeys support.
 
-# Classy 1.0.1
+VIctoryTrainer retains its feature implementation: F4 menu, search/favorites,
+vehicle/NPC/object creation, weapons/money, Z-ROX powers, resource bridge,
+freecam, world editing/group transforms/undo-redo/creation files, outfits,
+companions and protagonist-switching paths. Existing feature-specific
+experimental limitations still apply; listing a retained feature is not a new
+in-game certification. Universal core startup now supports both runtime routes.
 
-## New
+## Verified
 
-- **Get NVIDIA DLSS files**, beside **Get AMD FSR files**: fetches NVIDIA Streamline, DLSS and DLSS frame
-  generation (about 70 MB) from NVIDIA's GitHub, and shows when they are in place.
+MSVC release and all 42 trainer CTests; native launcher release and 343 launcher
+selftests plus original launcher checks; installer scratch tests including
+hash/tamper/traversal rejection and preservation; mapped-title native-handler
+binding and pre-interpreter bridge installation during a real LarpCity launch.
+Version metadata, archive integrity, clean installation, dependencies and
+privacy are checked in the final release verification artifacts.
 
-## Fixed
+## Gameplay limitations
 
-- **Apply environment overrides** no longer closes the launcher.
+LarpCity trainer visual opening, actual spawning, freecam, object editing and
+closed-menu FPS overhead remain unverified. The guarded run stopped on physical
+memory pressure at the first 3D transition; it was not a proven trainer crash.
+No new gameplay FPS, generated/displayed FPS or FG-retention figure is claimed.
+The latest matched no-trainer indoor measurements are historical development
+results, not an A/B for this trainer release.
 
-# Classy 1.0.0
+## Distribution changes
 
-The first release of Classy: the launcher rebuilt as a native Windows app with a Liquid Glass interface,
-bundled with the VIctory runtime and VIctoryTrainer 2.1.5.
+Complete compiled replacement shaders and binding sidecars are included (243
+files), with GPL HLSL/build sources. Both runtime dependency sets are app-local.
+The distributed LarpCity executable is the original official 1.3.0 binary,
+unchanged. The private working copy remains untouched; its Ignition-added game
+logo/version resources are not redistributed. Executable code sections match.
 
-## New
-
-- Liquid Glass interface drawn with Direct3D 11: glass buttons, tabs, menus, switches and sliders with their
-  springs, light and press effects. It draws only while something moves, and rests when minimised or while
-  the game runs.
-- Play buttons: pressed, a droplet buds off the button and merges into it with a spinner; the page leans in
-  towards the button while the game starts. When the game's window is up, a check draws itself in, the
-  button turns green and a green ring with particles opens from it across the window. If the start fails,
-  the button returns and says why.
-- Settings live in `%LOCALAPPDATA%\Classy\settings.json`; an earlier launcher's settings are copied once.
-- The runtime's window caption, in-game menu and play-script messages say Classy.
-
-## Fixed
-
-- Tabs and segmented choices select on a plain click (before, only a drag chose).
-- Group headers say "1 setting" rather than "1 settings" (Polish plurals too).
-
-## Contents
-
-`Classy.exe` (self-contained), `victory.exe`, `play-foxhound.ps1` and its helpers, `VIctoryTrainer\`
-(2.1.5), licences and notices. SHA-256 sums are in `BUILD-INFO.txt`.
+No saves, caches, logs, credentials, personal paths/configurations, game files,
+private dependencies or unconfirmed optional catalogs are included. Required
+licenses/credits remain. No automatic upload, GitHub release or push occurred.

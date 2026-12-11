@@ -913,7 +913,11 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(windows)]
+mod blob_scope;
+mod manifest;
 mod blobs;
+pub(crate) use blob_scope::windows_pipeline_identity;
+pub(crate) use blobs::set_windows_identity;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]

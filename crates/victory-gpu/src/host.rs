@@ -629,7 +629,19 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    if reaper::enabled() {
+        let mut resources = Vec::new();
+        for (_, item) in done {
+            match item {
+                Retired::Resource(resource) => resources.push(resource),
+                // Completion actions must finish on this path before returning.
+                other => drop(other),
+            }
+        }
+        reaper::completed(resources);
+    } else {
+        drop(done);
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -1151,6 +1163,15 @@ fn create() -> anyhow::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if !under_wine() {
+            let pix = GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok()
+                || GetModuleHandleW(w!("WinPixTimingCapturer.dll")).is_ok();
+            crate::pipeline::set_windows_identity(
+                adapter
+                    .as_ref()
+                    .and_then(|a| crate::pipeline::windows_pipeline_identity(a, pix)),
+            );
+        }
         let card = caption::card(caption::on(), adapter.as_ref());
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
@@ -1484,6 +1505,8 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Unique recording identity, stable across draws and changed on reset.
+    recording_id: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
@@ -5157,6 +5180,7 @@ pub(crate) mod copyq;
 pub(crate) mod indirects;
 mod font;
 mod lazy;
+mod reaper;
 pub(crate) fn release_compare_history(shadow: &crate::shadow::Shadow) {
     lazy::shadow_released(shadow);
 }
@@ -5614,6 +5638,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                recording_id: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
@@ -8156,6 +8181,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
+        self.recording_id.store(next_epoch(), Ordering::Relaxed);
         self.changed_something();
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
@@ -8233,6 +8259,10 @@ impl HostList {
     }
 
     /// See [`HostList::changed_something`].
+    pub(crate) fn recording_id(&self) -> u64 {
+        self.recording_id.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
     }

@@ -61,9 +61,25 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
 }
 
-/// Windows entries; driver/adapter mismatches are rejected by D3D12 and rebuilt.
-fn entries() -> Option<PathBuf> {
-    DIR.get().map(|d| d.join("blobs"))
+static WINDOWS_IDENTITY: OnceLock<Option<super::blob_scope::WindowsIdentity>> = OnceLock::new();
+
+pub(crate) fn set_windows_identity(identity: Option<super::blob_scope::WindowsIdentity>) {
+    if identity.is_none() {
+        tracing::warn!(
+            "pipeline blobs: native adapter/driver identity unavailable; persistent blobs disabled"
+        );
+    }
+    let _ = WINDOWS_IDENTITY.set(identity);
+}
+
+/// Native Windows never reads an unscoped legacy blob. Unknown identity disables
+/// disk reuse; the existing shader cache and source pipeline metadata are retained.
+pub(super) fn entries_dir() -> Option<PathBuf> {
+    let root = DIR.get()?;
+    if crate::host::under_wine() {
+        return Some(root.join("blobs"));
+    }
+    super::blob_scope::entries(root, WINDOWS_IDENTITY.get().copied().flatten())
 }
 
 /// Opt-in until matched gameplay measurements validate this port.
@@ -176,6 +192,7 @@ thread_local! {
     static CACHE_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
+    static LAST_GRAPHICS_NAME: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
 }
 
@@ -185,7 +202,7 @@ thread_local! {
 /// writer ([`on_disk`]); `make` then sees the creation fail, and says
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
-pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool, bool) {
+pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool, bool, Option<String>) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -196,8 +213,9 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     WARMING.set((warming, false));
     CACHE_READY.set(false);
     let _reset = Reset;
+    LAST_GRAPHICS_NAME.set(None);
     let made = make();
-    (made, WARMING.get().1, CACHE_READY.get())
+    (made, WARMING.get().1, CACHE_READY.get(), LAST_GRAPHICS_NAME.take())
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
@@ -218,7 +236,7 @@ pub(crate) fn on_disk(name: &str) -> bool {
     {
         return true;
     }
-    entries().is_some_and(|dir| {
+    entries_dir().is_some_and(|dir| {
         std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64)
     })
 }
@@ -243,7 +261,7 @@ fn read(name: &str) -> Found {
     {
         return Found::Blob(blob.clone());
     }
-    let Some(dir) = entries() else {
+    let Some(dir) = entries_dir() else {
         return Found::Absent;
     };
     let began = Instant::now();
@@ -368,6 +386,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    if kind != "compute" && super::manifest::enabled() {LAST_GRAPHICS_NAME.set(Some(name.to_owned()));}
     if WARMING.get().0 && kind != "compute" && on_disk(name) {
         WARMING.set((true, true));
         CACHE_READY.set(true);
@@ -548,9 +567,10 @@ fn send(job: Job) -> bool {
                     }
                     Job::Created => {
                         super::library::save_blob_metadata();
+                        super::manifest::flush();
                         say("a save of the list");
                     }
-                    Job::Flush(done) => { let _ = done.send(()); }
+                    Job::Flush(done) => { super::manifest::flush();let _ = done.send(()); }
                 }
             }
         });
@@ -574,7 +594,7 @@ fn send(job: Job) -> bool {
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole.
 fn write(name: &str, blob: &[u8], replace: bool) {
-    let Some(dir) = entries() else { return };
+    let Some(dir) = entries_dir() else { return };
     let path = path_of(&dir, name);
     if !replace && path.is_file() {
         return;
@@ -620,7 +640,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::library::metadata_waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::library::metadata_waiting() && WRITTEN.load(Relaxed) == written && !super::manifest::dirty() {
         return;
     }
     LAST.store(now, Relaxed);
