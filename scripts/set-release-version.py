@@ -23,7 +23,7 @@ def siblings(*items):
     return bytes(result)
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('file',type=Path);p.add_argument('--version',default='2.0.0');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('file',type=Path);p.add_argument('--version',default='2.0.1');a=p.parse_args()
     if a.file.name.lower()!='victory.exe':raise SystemExit('Only a staged victory.exe may be stamped')
     major,minor,patch=map(int,a.version.split('.'))
     strings={'FileDescription':'Classy '+a.version+' Original Runtime','ProductName':'Classy','FileVersion':a.version+'.0','ProductVersion':a.version,'OriginalFilename':'victory.exe','LegalCopyright':'Classy and upstream contributors; GPL-3.0-or-later','Comments':'Compatibility Preview'}

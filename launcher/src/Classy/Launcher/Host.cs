@@ -149,9 +149,11 @@ sealed partial class Host
 
     /// <summary>Play: checks, saves the profile, starts play-foxhound.ps1 with the launcher's environment.</summary>
     /// <summary>Starts the game; completes true once the game's window is up, false when the start failed (said why).</summary>
-    public async Task<bool> Play(System.Windows.Window owner, bool withTrainer)
+    public async Task<bool> Play(System.Windows.Window owner, bool withTrainer, bool withViceMenu = false)
     {
-        if (IsLarp) return await PlayLarp(owner, withTrainer);
+        if (Cfg.LaunchWithVise && withTrainer) { Say("Uncheck Launch with VISE before using VIctoryTrainer; their resource hooks must run separately.", true); return false; }
+        if (withViceMenu && !Cfg.LaunchWithVise) { Say("Enable Launch with VISE first.", true); return false; }
+        if (IsLarp) return await PlayLarp(owner, withTrainer, withViceMenu);
         if (Quiet)
         {
             // Scripted checks start nothing: the launch is stood in for (CLASSY_TEST_LAUNCH = fail, or a time in ms).
@@ -199,8 +201,13 @@ sealed partial class Host
         else start.EnvironmentVariables.Remove("CLASSY_VICTORYTRAINER_DIR");
         start.EnvironmentVariables.Remove("CLASSY_ZROX_EXE");
         Process script;
-        try { script = Process.Start(start); } catch { return false; }
-        if (script == null) return false;
+        ViseLaunch vise = null;
+        try {
+            vise = ViseLaunch.Configure(start, Path.Combine(Repo, "victory.exe"), Cfg.LaunchWithVise, withViceMenu, withTrainer, Cfg.ViseDir);
+            script = Process.Start(start);
+        } catch (Exception e) { vise?.Dispose(); Say(e.Message, true); return false; }
+        if (script == null) { vise?.Dispose(); return false; }
+        if (vise != null) _ = Task.Run(async () => { try { await script.WaitForExitAsync(); } finally { vise.Dispose(); } });
         began = DateTime.Now; seen = false; Last = null;
         if (sessionTimer == null)
         {

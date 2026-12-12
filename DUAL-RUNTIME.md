@@ -1,4 +1,4 @@
-# Classy 2.0.0 dual-runtime checkpoint
+# Classy 2.0.1: two runtimes
 
 The native Liquid Glass launcher can select the existing Classy engine or the
 unchanged LarpCity 1.3.0 engine. No Ignition window, artwork, updater, mod browser,
@@ -16,30 +16,17 @@ DLSS, FSR, frame-generation selections and capability checks use the original
 runtime interfaces. Selecting an option is not proof of hardware support or
 successful frame generation. RTX 4060 native DLSS FG is 2x; higher multipliers
 require a separately supported runtime path. No unlocker is silently bundled.
-Native LarpCity input is used for that runtime. TrueKeys and VIctoryTrainer
-remain available with Classy; their LarpCity ABI compatibility is unverified,
-so the launcher does not blindly inject them into LarpCity.
+Native LarpCity input is used for that runtime; TrueKeys applies to the Classy
+runtime. VIctoryTrainer starts with either runtime through its own button.
+Launch with VISE loads a VISE 0.4.0 bundle you supply, with either runtime. VISE
+and VIctoryTrainer use competing hooks, so only one of them is loaded at a time.
 
-## Verification and remaining blocker
+Live logs are bounded in the UI; full logs remain in the installation. Private
+commit, working set, dedicated and shared GPU memory are labelled separately.
+A guard stops only the child runtime below 1536 MiB available physical RAM or
+2048 MiB available commit. No system settings are changed.
 
-Release launcher compilation passed, original launcher selftest passed, and
-228 LarpCity configuration/argument/preset/INI checks passed. The existing
-Classy engine compilation, workspace tests and Clippy results are recorded in
-HANDOFF.md; its renderer was not changed for this launcher integration.
-
-Both Classy and standalone Ignition started the same isolated LarpCity binary
-and imported graphics configuration, but automated inputs did not get past the
-account picker in either route. A temporary input test was restored afterward.
-There is no valid matched gameplay FPS/P99, FG retention or visual-quality
-result for this integration. Menu FPS must never be presented as gameplay FPS.
-Next test: use physical input to enter the world, then compare the same save,
-route, camera, warm cache, graphics and frame-generation state in both launchers.
-Only afterward increase quality one group at a time.
-
-Live logs are bounded in the UI; full logs remain in the private installation.
-Private commit, working set, dedicated and shared GPU memory are labelled
-separately. A guard stops only the child runtime below 1536 MiB available
-physical RAM or 2048 MiB available commit. No system settings are changed.
+See RELEASE-NOTES.md for what has and has not been confirmed in gameplay.
 
 ## Build and distribution
 
@@ -53,8 +40,7 @@ Run this from that source folder's own directory instead if Rustup needs to
 select its rust-toolchain.toml. Use build-path remapping for distributable
 binaries. The supplied LarpCity binary is reused from the published 1.3.0
 archive, not rebuilt or altered by this integration. Its code/data sections
-match the privately installed Ignition-branded reference; only PE resources
-differ. Both hashes are recorded in the local verification report.
+match an Ignition-branded copy; only PE resources differ.
 
 The flat archive has INSTALL.cmd, verified payloads and an installation map.
 Extract everything and run INSTALL.cmd; PLAY.cmd in the resulting installation

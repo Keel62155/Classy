@@ -48,9 +48,9 @@ built with are listed, with their licence text, in `THIRD-PARTY-NOTICES.md`.
 
 ## VIctoryTrainer
 
-VIctoryTrainer 2.1.5 (`trainer/VIctoryTrainer`) is a modified version of ScriptHook VI
+VIctoryTrainer 2.2.0 (`trainer/VIctoryTrainer-2.2.0`) is a modified version of ScriptHook VI
 (GPL-3.0-or-later) with code ported from Z-ROX 0.2.7 (GPL-3.0-or-later), and uses GTA VI NativeDB
-(CC BY 4.0). See `trainer/VIctoryTrainer/victorytrainer/NOTICE.md`; in a built copy,
+(CC BY 4.0). See `trainer/VIctoryTrainer-2.2.0/victorytrainer/NOTICE.md`; in a built copy,
 `VIctoryTrainer\NOTICE.md` and `VIctoryTrainer\licenses\`. Its C/C++ dependencies (Dear ImGui,
 MinHook, Zydis, Zycore) are in `third_party/` with their licences.
 
@@ -63,7 +63,7 @@ is included under third_party/truekeys, with a documented Classy host adapter.
 Kenney Input Prompts artwork is CC0; both upstream notices accompany releases.
 The original Windows installer DLL is not substituted for a game DLL.
 
-## LarpCity 1.3.0 performance integration (local test candidate)
+## LarpCity 1.3.0 performance integration
 
 Reused GPL-3.0-or-later implementations from larpcity/larp commit f2d29fea48a920b608c2e750d25ebfe06e0288c2: stack-first heap range storage; early heap-table lookup caching; bounded release-only reclamation; native per-adapter/driver/PIX cache identity; warm-manifest codec, atomic file writing and runtime-module identity. Classy adapts these to its own recording lifetimes, retirement gate, cache metadata and conservative sampler generation checks. Existing GPL and third-party attribution remains applicable. No private Whiplash implementation or game binary/data was imported.
 

@@ -165,6 +165,7 @@ public partial class MainWindow
     void LarpTools(LarpProfile p)
     {
         ReleaseAbout();
+        ViseSettings();
         var (state, rows) = U.Card("LarpCity runtime and compatibility");
         U.Add(rows, U.Para("LarpCity 1.3.0 runs unchanged. Play with VIctoryTrainer uses its dedicated compatibility loader and resource bridge; interactive gameplay validation is pending. Ordinary Play retains native input. TrueKeys remains specific to the original Classy runtime.", 13, U.White(.7), 20));
         foreach (var feature in Hardware.LarpFeatures(Hardware.Cards().FirstOrDefault(), p.Package.Bin))

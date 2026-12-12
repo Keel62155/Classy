@@ -229,7 +229,7 @@ public partial class MainWindow
         bindings.Click += (_, _) => {
             var file = Path.Combine(host.Repo, "truekeys.ini");
             if (File.Exists(file)) { var open = new System.Diagnostics.ProcessStartInfo("notepad.exe") { UseShellExecute = true }; open.ArgumentList.Add(file); System.Diagnostics.Process.Start(open); }
-            else MessageBox.Show(L("Extract the complete Classy 2.0.0 release first.", "Najpierw rozpakuj pełne wydanie Classy 2.0.0."));
+            else MessageBox.Show(L("Extract the complete Classy 2.0.1 release first.", "Najpierw rozpakuj pełne wydanie Classy 2.0.1."));
         };
         U.Add(srows, new U.SettingRow("TrueKeys 0.2.1", L("Native keyboard/mouse actions and contextual keycaps. Physical controllers automatically retain controller input and prompts. Saved bindings reload while playing.", "Natywna klawiatura i mysz. Kontroler automatycznie zachowuje swoje przyciski i podpowiedzi."), false, bindings));
         var preload = new GlassSwitch(C.Preload) { Name = "Preload" };
@@ -319,6 +319,7 @@ public partial class MainWindow
     void SystemTab()
     {
         ReleaseAbout();
+        ViseSettings();
         var (pc, prow) = U.Card(Str.Tr("pc"));
         var hw = host.Hw;
         FrameworkElement Kv(string k, string v)
@@ -394,8 +395,27 @@ public partial class MainWindow
 
     void ReleaseAbout()
     {
-        var (card, rows) = U.Card("About Classy 2.0.0");
+        var (card, rows) = U.Card("About Classy 2.0.1");
         U.Add(rows, U.Para("Compatibility Preview · VIctoryTrainer 2.2.0 · LarpCity 1.3.0. Liquid Glass launcher with separate runtime profiles. LarpCity trainer startup is verified; interactive trainer gameplay and overhead still require validation. Required licenses accompany this installation.", 12.5, U.White(.65), 19));
+        Add(card);
+    }
+
+    void ViseSettings()
+    {
+        var choose = new GlassButton { Content = "Choose folder…", Size = GlassSize.Sm, Name = "ViseDirectoryButton" };
+        var (card, rows) = U.Card("VISE 0.4.0", choose);
+        var path = U.Para(string.IsNullOrWhiteSpace(C.ViseDir) ? "Select your extracted VISE runner bundle." : C.ViseDir, 12, U.White(.7), 18);
+        choose.Click += (_, _) =>
+        {
+            if (host.Running) return;
+            var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "Select the VISE 0.4.0 runner bundle", Multiselect = false };
+            if (dialog.ShowDialog(this) != true) return;
+            try { C.ViseDir = ViseLaunch.ResolveBundle(dialog.FolderName); host.Save(); path.Text = C.ViseDir; Toast("VISE folder saved."); }
+            catch (Exception e) { Toast(e.Message, true); }
+        };
+        U.Add(rows, path);
+        U.Add(rows, U.Para("Check Launch with VISE beside Play. Regular Play loads VISE without ViceMenu; Play with ViceMenu loads its menu too. VIctoryTrainer runs separately. Native keyboard, mouse and controller input are retained.", 12, U.White(.5), 18));
+        refresh.Add(() => choose.IsEnabled = !host.Running);
         Add(card);
     }
 

@@ -6,7 +6,7 @@ function Get-ReleaseHash([string]$Path) {
     try { [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
     finally { $sha.Dispose(); $stream.Dispose() }
 }
-if (!$Destination) { $Destination = Join-Path $PSScriptRoot 'Classy-2.0.0' }
+if (!$Destination) { $Destination = Join-Path $PSScriptRoot 'Classy-2.0.1' }
 $Destination = [IO.Path]::GetFullPath($Destination)
 $layout = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'install-layout.json') -Raw | ConvertFrom-Json
 # Validate the entire archive before replacing any installed file.
@@ -33,5 +33,5 @@ foreach ($entry in $layout) {
     }
     Copy-Item -LiteralPath $source -Destination $target -Force
 }
-Write-Host "Installed Classy 2.0.0: $Destination"
+Write-Host "Installed Classy 2.0.1: $Destination"
 if (!$NoLaunch) { & (Join-Path $Destination 'scripts\start-dual-runtime.ps1') -InstallRoot $Destination }

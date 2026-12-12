@@ -147,7 +147,7 @@ $settings = @{
     # finish them before the world (38-46 s, not 170 s). Intro cutscene 18.5 -> 26-27 FPS, no half-second stalls.
     # The wait stays at 500 ms: at 50 ms a pass a face needs is dropped.
     VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = '6'; VICTORY_PIPELINE_SLOW = '0'
-    VICTORY_BUILD_NAME = 'Classy-2.0.0'
+    VICTORY_BUILD_NAME = 'Classy-2.0.1'
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
     VICTORY_SLOT_EVICT = '1'
     VICTORY_ALLOCATOR_TRIM = '1'
@@ -379,6 +379,13 @@ if ($trainerProfile) {
     Write-Host "VIctoryTrainer profile: $trainerProfile (F4 opens the menu in Story Mode)"
 }
 # Switches left over in this window are cleared; path settings stay (victory.toml gives them otherwise).
+if ($env:CLASSY_VISE_ENABLED -eq '1') {
+    # Per-launch selection only; never rewrite the user's stored overrides.
+    $settings.VICTORY_SCRIPTHOOK = '0'
+    $settings.VICTORY_LOAD_DLLS = ''
+    $env:SHVI_NO_MODS_START = '1'
+    $env:SHVI_RUNNER_START = $null
+}
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }

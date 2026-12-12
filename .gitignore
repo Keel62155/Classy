@@ -100,10 +100,16 @@ Thumbs.db
 # trainer dependencies' own files, kept as their projects ship them
 !/launcher/shaders/**/*.cso
 !/third_party/**
+# The same for bundled source trees: without these, a commit silently loses files they need.
+!/corresponding-source/**
+!/trainer/VIctoryTrainer-2.2.0/third_party/**
 
 /third_party/truekeys/assets/keycaps/glyphs.bin
 /third_party/truekeys/target/
 /third_party/truekeys/out/
+/trainer/VIctoryTrainer-2.2.0/compat/classy/third_party/truekeys/assets/keycaps/glyphs.bin
+/trainer/VIctoryTrainer-2.2.0/compat/classy/third_party/truekeys/target/
+/trainer/VIctoryTrainer-2.2.0/compat/classy/third_party/truekeys/out/
 
 # Python verification helpers
 __pycache__/

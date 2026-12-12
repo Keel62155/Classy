@@ -46,6 +46,24 @@ def scan(files):
                     raise ValueError("Local build path needs review: " + name)
 
 
+# Development records stay in the private repository; README.md is supplied by the
+# project owner. Nothing here is needed to build, run or license the release.
+PRIVATE_DOCUMENTS = {
+    "README.md", "HANDOFF.md", "LARPCITY-1.3.0-AUDIT.md", "LARPCITY-BENCHMARK-REPORT.md",
+    "LARPCITY-GAMEPLAY-CHECKPOINT.md", "LARPCITY-MATCHED-BENCHMARKS.md", "TRUEKEYS-VERIFICATION.md",
+    "TRAINER-LARPCITY-COMPATIBILITY.md", "docs/classy-ignition-matched-20261211.json",
+    "trainer/VIctoryTrainer-2.2.0/HANDOFF.md", "trainer/VIctoryTrainer-2.2.0/CLASSY-RELEASE-HANDOFF.md",
+}
+
+
+def git_line_endings(name, data):
+    """Match .gitattributes, so the hash manifest also holds for a GitHub checkout."""
+    if b"\0" in data[:8000]:
+        return data
+    data = data.replace(b"\r\n", b"\n")
+    return data.replace(b"\n", b"\r\n") if name.lower().endswith((".cmd", ".ps1")) else data
+
+
 def scrub_document(name, data):
     if Path(name).suffix.lower() not in {".md", ".txt", ".cmd"}:
         return data
@@ -54,6 +72,7 @@ def scrub_document(name, data):
     except UnicodeDecodeError:
         return data
     text = re.sub(r"(?i)C:[\\/]Users[\\/][^\\/\s`'\"]+", "USER_HOME", text)
+    text = re.sub(r"(?i)/mnt/c/Users/[^/\s`'\"]+", "USER_HOME", text)
     text = re.sub(r"(?i)C:[\\/]xu(?:[\\/][A-Za-z0-9_.-]+)+", "LOCAL_CHECKPOINT", text)
     return text.encode("utf-8")
 
@@ -125,6 +144,7 @@ def main():
         for name in donor_paths:
             if name:
                 sources["corresponding-source/LarpCity-1.3.0/" + name] = (donor / name).read_bytes()
+    sources = {name: git_line_endings(name, data) for name, data in sources.items() if name not in PRIVATE_DOCUMENTS}
     scan(sources.items())
     for name, data in sources.items():
         path = dest / name
@@ -133,9 +153,9 @@ def main():
     provenance = {"classy_commit": commit,
                   "donor_commit": "f2d29fea48a920b608c2e750d25ebfe06e0288c2",
                   "trainer": "2.2.0; universal compatibility preview; public catalogs",
-                  "status": "See HANDOFF and TRAINER-LARPCITY-COMPATIBILITY.md for actual validation and limitations",
+                  "status": "Compatibility Preview; see RELEASE-NOTES.md for validation and limitations",
                   "files": {name: digest(data) for name, data in sorted(sources.items())}}
-    (dest / "CHECKPOINT-SOURCE.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+    (dest / "CHECKPOINT-SOURCE.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8", newline="\n")
     if args.source_only:
         print(json.dumps({"source": str(dest), "files": len(sources), "privacy_scan": "passed"}, indent=2))
         return
@@ -200,14 +220,14 @@ def main():
             if path.is_file():
                 notices.append(("licenses/" + path.name, notice_text(path)))
         notices.append(("LarpCity/LICENSE", notice_text(args.larp_source / "LICENSE")))
-        notices.append(("Runtime provenance", "Classy 2.0.0 Compatibility Preview; VIctoryTrainer 2.2.0. LarpCity 1.3.0, f2d29fea48a920b608c2e750d25ebfe06e0288c2; GPL-3.0-or-later. Unmodified official executable and complete compiled replacement-shader tree, built from the GPL replacement sources included in corresponding-source/LarpCity-1.3.0. Personal Ignition game-logo branding is not redistributed. Ignition nonvisual settings/helpers: MIT, 67b24eca7c5c661798c8427d475b1f6f19f7a753. NVIDIA, AMD and Microsoft runtime components retain their separate terms; no game content or personal profiles included. Native LarpCity input is used. Classy TrueKeys is original-runtime specific; VIctoryTrainer has an isolated LarpCity startup route with interactive gameplay validation pending."))
+        notices.append(("Runtime provenance", "Classy 2.0.1 Compatibility Preview; VIctoryTrainer 2.2.0. LarpCity 1.3.0, f2d29fea48a920b608c2e750d25ebfe06e0288c2; GPL-3.0-or-later. Unmodified official executable and complete compiled replacement-shader tree, built from the GPL replacement sources included in corresponding-source/LarpCity-1.3.0. Personal Ignition game-logo branding is not redistributed. Ignition nonvisual settings/helpers: MIT, 67b24eca7c5c661798c8427d475b1f6f19f7a753. NVIDIA, AMD and Microsoft runtime components retain their separate terms; no game content or personal profiles included. Native LarpCity input is used. Classy TrueKeys is original-runtime specific; VIctoryTrainer has an isolated LarpCity startup route with interactive gameplay validation pending."))
         # Original Classy's cross-vendor FG backend and Agility SDK are app-local too.
         for name in ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll"):
             runtime["amd-sdk/FidelityFX/bin/" + name] = runtime["runtimes/larpcity/bin/fsr/" + name]
         runtime["D3D12/D3D12Core.dll"] = runtime["runtimes/larpcity/bin/D3D12/D3D12Core.dll"]
         for name in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
             runtime[name] = runtime["runtimes/larpcity/bin/" + name]
-        runtime["release-manifest.json"] = json.dumps({"Classy":"2.0.0","VIctoryTrainer":"2.2.0","LarpCity":"1.3.0","Status":"Compatibility Preview","ShaderWarmingWorkers":6,"LarpCityExecutableSHA256":digest(core)},indent=2).encode()
+        runtime["release-manifest.json"] = json.dumps({"Classy":"2.0.1","VIctoryTrainer":"2.2.0","LarpCity":"1.3.0","Status":"Compatibility Preview","ShaderWarmingWorkers":6,"LarpCityExecutableSHA256":digest(core)},indent=2).encode()
     runtime["scripts/start-classy-isolated.ps1"] = (root / "scripts/start-classy-isolated.ps1").read_bytes()
     runtime["PLAY.cmd"] = b'@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\\start-classy-isolated.ps1"\r\n'
     if args.larp_archive:

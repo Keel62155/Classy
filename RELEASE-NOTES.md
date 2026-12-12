@@ -1,46 +1,43 @@
-# Classy 2.0.0 — Compatibility Preview
+# Classy 2.0.1: Compatibility Preview
 
-Bundled versions: Classy 2.0.0; VIctoryTrainer 2.2.0; LarpCity 1.3.0
-(f2d29fea48a920b608c2e750d25ebfe06e0288c2).
+Contains Classy 2.0.1, VIctoryTrainer 2.2.0, TrueKeys 0.2.1 and LarpCity 1.3.0.
 
-Includes the Liquid Glass dual-runtime launcher, all 101 Ignition graphics
-settings and exact presets, contextual help, technical labels, separate runtime
-configuration/overrides, native DLSS/FSR/FG controls, auto minimize/restore,
-monitoring, memory guards and existing original-runtime TrueKeys support.
+## New since 2.0.0
 
-VIctoryTrainer retains its feature implementation: F4 menu, search/favorites,
-vehicle/NPC/object creation, weapons/money, Z-ROX powers, resource bridge,
-freecam, world editing/group transforms/undo-redo/creation files, outfits,
-companions and protagonist-switching paths. Existing feature-specific
-experimental limitations still apply; listing a retained feature is not a new
-in-game certification. Universal core startup now supports both runtime routes.
+- **Launch with VISE**: an optional Liquid Glass checkbox beside the Play
+  buttons. Choose your VISE 0.4.0 runner bundle folder in System > VISE. The
+  choice is remembered and works with either runtime. VISE itself is not bundled.
+- **Play with ViceMenu**: starts the game with VISE's own menu. Available when
+  Launch with VISE is on.
+- VISE and VIctoryTrainer use competing game hooks, so the launcher never loads
+  both. Your existing VISE configuration is restored when the game closes.
 
-## Verified
+## Fixed
 
-MSVC release and all 42 trainer CTests; native launcher release and 343 launcher
-selftests plus original launcher checks; installer scratch tests including
-hash/tamper/traversal rejection and preservation; mapped-title native-handler
-binding and pre-interpreter bridge installation during a real LarpCity launch.
-Version metadata, archive integrity, clean installation, dependencies and
-privacy are checked in the final release verification artifacts.
+- The installer no longer depends on optional PowerShell modules to check files.
+- The VISE and Kerosene licence texts for code used by VIctoryTrainer are now
+  included, and an author's name in the Liquid Glass notice is corrected.
+- A LarpCity source file skipped by .gitignore in 2.0.0 is now kept.
 
-## Gameplay limitations
+## Unchanged
 
-LarpCity trainer visual opening, actual spawning, freecam, object editing and
-closed-menu FPS overhead remain unverified. The guarded run stopped on physical
-memory pressure at the first 3D transition; it was not a proven trainer crash.
-No new gameplay FPS, generated/displayed FPS or FG-retention figure is claimed.
-The latest matched no-trainer indoor measurements are historical development
-results, not an A/B for this trainer release.
+Both game runtimes, VIctoryTrainer's features, TrueKeys and all graphics
+settings are the same as in 2.0.0. There is no performance change in this release.
 
-## Distribution changes
+## Install or update
 
-Complete compiled replacement shaders and binding sidecars are included (243
-files), with GPL HLSL/build sources. Both runtime dependency sets are app-local.
-The distributed LarpCity executable is the original official 1.3.0 binary,
-unchanged. The private working copy remains untouched; its Ignition-added game
-logo/version resources are not redistributed. Executable code sections match.
+Extract the whole ZIP to a writable folder and run INSTALL.cmd, then PLAY.cmd in
+the installed folder. To update, close Classy and the game, then run in PowerShell:
 
-No saves, caches, logs, credentials, personal paths/configurations, game files,
-private dependencies or unconfirmed optional catalogs are included. Required
-licenses/credits remain. No automatic upload, GitHub release or push occurred.
+    .\install-classy.ps1 -Destination "your existing Classy folder"
+
+Settings, key bindings, saves and caches are kept, and replaced program files are
+backed up. Supply your own legally obtained game; no game files are included.
+
+## Known limits
+
+- VISE, ViceMenu and VIctoryTrainer's in-game features (menu, spawning, freecam,
+  world editor) have not been confirmed in LarpCity gameplay.
+- VISE and ViceMenu have not been confirmed in gameplay on the Classy runtime.
+- The game uses a lot of memory. The launcher stops it if free memory runs
+  critically low, so close other large programs first.

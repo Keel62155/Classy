@@ -17,8 +17,9 @@ sealed partial class Host
     readonly Queue<string> liveLarpLines = new();
     public string LarpTail { get { lock (liveLarpLines) return string.Join(Environment.NewLine, liveLarpLines); } }
 
-    public async Task<bool> PlayLarp(Window owner, bool withTrainer)
+    public async Task<bool> PlayLarp(Window owner, bool withTrainer, bool withViceMenu = false)
     {
+        ViseLaunch? vise = null;
         try
         {
             if (Quiet) { Say("LarpCity would start here; no process launched."); return true; }
@@ -35,6 +36,7 @@ sealed partial class Host
             if (!File.Exists(plan.FileName)) throw new IOException("Import the LarpCity 1.3.0 runtime into this separate installation first.");
             if (RuntimeMemory.Read() is { } memory && (memory.Physical < 1536L * 1024 * 1024 || memory.Commit < 2048L * 1024 * 1024))
                 throw new IOException("Insufficient RAM/commit headroom for a safe test. Close unneeded apps first.");
+            vise = ViseLaunch.Configure(plan, plan.FileName, Cfg.LaunchWithVise, withViceMenu, withTrainer, Cfg.ViseDir);
             Directory.CreateDirectory(Path.Combine(Larp.Root, "logs"));
             LarpLog = Path.Combine(Larp.Root, "logs", "classy-larp-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
             var writer = new StreamWriter(new FileStream(LarpLog, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false)) { AutoFlush = true };
@@ -42,7 +44,7 @@ sealed partial class Host
             writer.WriteLine("# " + string.Join(" ", plan.Environment.Where(p => p.Key.StartsWith("LARP_")).OrderBy(p => p.Key).Select(p => p.Key + "=" + p.Value)));
             Process game;
             try { game = Process.Start(plan) ?? throw new IOException("LarpCity did not start."); }
-            catch { writer.Dispose(); throw; }
+            catch { writer.Dispose(); vise?.Dispose(); throw; }
             LarpProcess = game; Running = true; LarpStatus = "Starting LarpCity"; Raise();
             var restoreWindowState = owner.WindowState;
             bool minimizedForGame = false;
@@ -78,6 +80,7 @@ sealed partial class Host
                 await game.WaitForExitAsync(); await Task.WhenAll(stdout, stderr);
                 int code = game.ExitCode;
                 writer.WriteLine("# exit=" + code); writer.Dispose();
+                vise?.Dispose();
                 _ = owner.Dispatcher.BeginInvoke(() =>
                 {
                     Running = false; LarpStatus = "Exited: " + code; LarpCrash = DescribeExit(code);
@@ -110,7 +113,7 @@ sealed partial class Host
             Say("LarpCity is still preparing; inspect Live logs.", true);
             return true;
         }
-        catch (Exception ex) { Say(ex.Message, true); return false; }
+        catch (Exception ex) { vise?.Dispose(); Say(ex.Message, true); return false; }
     }
     // Avoid rebuilding the native settings page on every title/log update.
     public event Action? LarpTick;

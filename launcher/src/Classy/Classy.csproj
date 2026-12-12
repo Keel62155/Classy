@@ -10,14 +10,14 @@
     <AssemblyName>Classy</AssemblyName>
     <ApplicationIcon>Assets\Classy.ico</ApplicationIcon>
     <NoWarn>$(NoWarn);CA1416</NoWarn>
-    <Version>2.0.0</Version>
-    <AssemblyVersion>2.0.0.0</AssemblyVersion>
-    <FileVersion>2.0.0.0</FileVersion>
-    <InformationalVersion>2.0.0</InformationalVersion>
+    <Version>2.0.1</Version>
+    <AssemblyVersion>2.0.1.0</AssemblyVersion>
+    <FileVersion>2.0.1.0</FileVersion>
+    <InformationalVersion>2.0.1</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Product>Classy</Product>
     <AssemblyTitle>Classy</AssemblyTitle>
-    <Description>Classy 2.0.0 dual-runtime launcher with VIctoryTrainer 2.2.0</Description>
+    <Description>Classy 2.0.1 dual-runtime launcher with VIctoryTrainer 2.2.0</Description>
   </PropertyGroup>
 
   <ItemGroup>

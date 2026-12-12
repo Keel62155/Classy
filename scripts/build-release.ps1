@@ -7,7 +7,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
-if(!$Destination){$Destination=Join-Path $root ('dist\Classy-2.0.0-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))}
+if(!$Destination){$Destination=Join-Path $root ('dist\Classy-2.0.1-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))}
 if(!$NvidiaSdk){$NvidiaSdk=Join-Path $root 'nvidia-sdk\Streamline'}
 $trainer=Join-Path $root 'trainer\VIctoryTrainer-2.2.0'
 $larp=Join-Path $root 'corresponding-source\LarpCity-1.3.0'
@@ -23,9 +23,9 @@ Copy-Item (Join-Path $root 'target\classy-build\trainer-package\VIctoryTrainer 2
 $trainerSource=Join-Path $Destination 'VIctoryTrainer-2.2.0-Source'
 & python (Join-Path $trainer 'victorytrainer\tools\export_source.py') $trainer $trainerSource --no-zip
 if($LASTEXITCODE){throw 'Trainer source export failed'}
-& python (Join-Path $PSScriptRoot 'export-larpcity-checkpoint.py') --trainer-source $trainerSource --stage $stage --source-out (Join-Path $Destination 'Classy-2.0.0-Source') --zip-out (Join-Path $Destination 'Classy-2.0.0.zip') --nvidia-sdk $NvidiaSdk --larp-archive $LarpArchive --larp-source $larp
+& python (Join-Path $PSScriptRoot 'export-larpcity-checkpoint.py') --trainer-source $trainerSource --stage $stage --source-out (Join-Path $Destination 'Classy-2.0.1-Source') --zip-out (Join-Path $Destination 'Classy-2.0.1.zip') --nvidia-sdk $NvidiaSdk --larp-archive $LarpArchive --larp-source $larp
 if($LASTEXITCODE){throw 'Dual-runtime packaging failed'}
-Copy-Item (Join-Path $root 'RELEASE-NOTES.md'),(Join-Path $root 'HANDOFF.md') $Destination
+Copy-Item (Join-Path $root 'RELEASE-NOTES.md') $Destination
 $sums=Get-ChildItem $Destination -File | Where-Object Extension -eq '.zip' | ForEach-Object { ((Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()+'  '+$_.Name) }
 [IO.File]::WriteAllLines((Join-Path $Destination 'SHA256SUMS.txt'),$sums,[Text.UTF8Encoding]::new($false))
-Write-Host "Classy 2.0.0 compatibility preview: $Destination"
+Write-Host "Classy 2.0.1 compatibility preview: $Destination"

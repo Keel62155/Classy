@@ -13,6 +13,39 @@ static class LarpSelfTest
         Directory.CreateDirectory(Path.Combine(root, "data", "7952987A"));
         try
         {
+            // VISE fixtures never execute a DLL or game. Exercise both runtime
+            // directory layouts and exact per-process plugin/config selection.
+            string viseBundle=Path.Combine(root,"vise-bundle");
+            Directory.CreateDirectory(Path.Combine(viseBundle,"plugins"));Directory.CreateDirectory(Path.Combine(viseBundle,"profiles"));Directory.CreateDirectory(Path.Combine(viseBundle,"scripts"));
+            File.WriteAllText(Path.Combine(viseBundle,"vise-bundle.json"),"{\"version\":\"0.4.0\",\"entry_proxy\":\"xinput1_4.dll\"}");
+            foreach(string name in new[]{"xinput1_4.dll","vise_core.dll","plugins/vise-menu.asi","plugins/vise-mnk.asi","plugins/vise-luau.asi","profiles/test.json","scripts/test.luau"})File.WriteAllText(Path.Combine(viseBundle,name),"fixture "+name);
+            foreach(string runtime in new[]{"classy","larp"}) {
+                string folder=Path.Combine(root,"vise-check-"+runtime);Directory.CreateDirectory(folder);
+                string exe=Path.Combine(folder,runtime=="classy"?"victory.exe":"larp.exe");
+                var process=new System.Diagnostics.ProcessStartInfo(exe);
+                byte[] originalIni=System.Text.Encoding.UTF8.GetBytes("; preserve exactly\r\n[vise]\r\ntick_hz=57\r\n");
+                string config=Path.Combine(folder,"vise.ini");File.WriteAllBytes(config,originalIni);
+                using(var lease=ViseLaunch.Configure(process,exe,true,false,false,viseBundle)) {
+                    var selected=LarpIni.Load(config);string plugins=Path.Combine(folder,selected.Get("vise","plugins_dir")!);
+                    Check(process.Environment["VISE_XINPUT_NO_BOOTSTRAP"]=="0",runtime+" VISE bootstrap enabled");
+                    Check(!File.Exists(Path.Combine(plugins,"vise-menu.asi"))&&!File.Exists(Path.Combine(plugins,"vise-mnk.asi"))&&File.Exists(Path.Combine(plugins,"vise-luau.asi")),runtime+" regular VISE excludes ViceMenu and competing mouse input");
+                    Check(selected.Get("vise","tick_hz")=="57",runtime+" existing VISE configuration preserved");
+                }
+                Check(File.ReadAllBytes(config).SequenceEqual(originalIni),runtime+" exact VISE configuration restored on exit");
+                using(var lease=ViseLaunch.Configure(process,exe,true,true,false,viseBundle)) {
+                    var selected=LarpIni.Load(config);
+                    Check(File.Exists(Path.Combine(folder,selected.Get("vise","plugins_dir")!,"vise-menu.asi"))&&selected.Get("vise","enable_overlay")=="true",runtime+" ViceMenu loads original plugin and overlay");
+                }
+                ViseLaunch.Configure(process,exe,false,false,false,"");
+                Check(process.Environment["VISE_XINPUT_NO_BOOTSTRAP"]=="1"&&process.Environment["VISE_DISABLE_BOOTSTRAP"]=="1",runtime+" unchecked VISE cannot bootstrap");
+                bool conflict=false;try{ViseLaunch.Configure(process,exe,true,false,true,viseBundle);}catch(IOException){conflict=true;}
+                Check(conflict,runtime+" VISE and trainer cannot launch together");
+                bool disabledMenu=false;try{ViseLaunch.Configure(process,exe,false,true,false,viseBundle);}catch(IOException){disabledMenu=true;}
+                Check(disabledMenu,runtime+" ViceMenu requires enabled VISE");
+            }
+            var viseCfg=new Cfg{LaunchWithVise=true,ViseDir=viseBundle,Output="1664x936"};
+            string viseConfig=Path.Combine(root,"vise-preferences.json");viseCfg.Save(viseConfig);var savedVise=Cfg.Load(viseConfig);
+            Check(savedVise.LaunchWithVise&&savedVise.ViseDir==viseBundle&&savedVise.Output=="1664x936","VISE preference/directory persist without losing display settings");
             string trainerProfile = Path.Combine(root, "trainer");
             string shvi = Path.Combine(trainerProfile, "shvi");
             Directory.CreateDirectory(Path.Combine(shvi, "plugins"));

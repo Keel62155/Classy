@@ -154,22 +154,40 @@ public partial class MainWindow : Window, Tools.IScriptHost
         // launch starts, then "Started" in green behind a wave of colour; back to idle when the game ends.
         string starting = L("Starting", "Uruchamianie"), started = L("Started", "Uruchomiono");
         var play = new GlassActionButton(Str.Tr("play"), starting, started, GlassMaterial.Tinted, Brushes.White, Brushes.Black) { Name = "PlayButton", FontSize = 15 };
-        play.Margin = new Thickness(0, 20, 0, 0);
+        var playRow = new Grid { Margin = new Thickness(0, 20, 0, 0) };
+        playRow.ColumnDefinitions.Add(new ColumnDefinition());
+        playRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         play.Action = () => host.Play(this, false);
         play.Sweep = SweepFrom;
-        s.Children.Add(play);
+        playRow.Children.Add(play);
+        var vise = new GlassCheckbox(C.LaunchWithVise) { Name = "LaunchWithVise", VerticalAlignment = VerticalAlignment.Center };
+        System.Windows.Automation.AutomationProperties.SetName(vise, "Launch with VISE");
+        var viseLabel = U.Line("Launch with VISE", 11.5, FontWeights.Medium, U.White(.85), 18);
+        viseLabel.Margin = new Thickness(7, 0, 0, 0);
+        viseLabel.MouseLeftButtonDown += (_, e) => { vise.Toggle(); e.Handled = true; };
+        var viseRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0), ToolTip = "Use your configured VISE 0.4.0 bundle. Configure its folder in System. Native input is retained." };
+        viseRow.Children.Add(vise); viseRow.Children.Add(viseLabel); Grid.SetColumn(viseRow, 1); playRow.Children.Add(viseRow);
+        vise.Toggled += on => { C.LaunchWithVise = on; host.Save(); host.Raise(); };
+        s.Children.Add(playRow);
         var trainer = new GlassActionButton(L("Play with VIctoryTrainer", "Graj z VIctoryTrainer"), starting, started, GlassMaterial.Clear, Brushes.Transparent, Brushes.White) { Name = "TrainerButton", FontSize = 15 };
         trainer.Margin = new Thickness(0, 12, 0, 0);
         trainer.Action = () => host.Play(this, true);
         trainer.Sweep = SweepFrom;
         s.Children.Add(trainer);
+        var viceMenu = new GlassActionButton("Play with ViceMenu", starting, started, GlassMaterial.Clear, Brushes.Transparent, Brushes.White) { Name = "ViceMenuButton", FontSize = 15, Margin = new Thickness(0, 12, 0, 0) };
+        viceMenu.Action = () => host.Play(this, false, true); viceMenu.Sweep = SweepFrom;
+        s.Children.Add(viceMenu);
         bool wasRunning = false;
         heroRefresh.Add(() =>
         {
-            trainer.IsEnabled = true;
-            trainer.ToolTip = host.IsLarp ? "Loads VIctoryTrainer from its separate profile. F4 opens the trainer; LarpCity keeps its own settings menu." : null;
+            vise.IsEnabled = !host.Running;
+            viseLabel.Opacity = host.Running ? .4 : 1;
+            trainer.IsEnabled = !C.LaunchWithVise;
+            trainer.ToolTip = C.LaunchWithVise ? "Uncheck Launch with VISE to use VIctoryTrainer. Their native resource hooks must not run together." : host.IsLarp ? "Loads VIctoryTrainer from its separate profile. F4 opens the trainer; LarpCity keeps its own settings menu." : null;
+            viceMenu.IsEnabled = C.LaunchWithVise;
+            viceMenu.ToolTip = C.LaunchWithVise ? "Launch VISE with its ViceMenu plugin. VIctoryTrainer remains disabled for this session." : "Enable Launch with VISE first.";
             // The game has ended: the buttons are handed back (the droplet splits off again).
-            if (wasRunning && !host.Running) { play.Reset(); trainer.Reset(); }
+            if (wasRunning && !host.Running) { play.Reset(); trainer.Reset(); viceMenu.Reset(); }
             wasRunning = host.Running;
         });
 

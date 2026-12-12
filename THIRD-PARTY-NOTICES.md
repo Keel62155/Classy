@@ -8,7 +8,7 @@ of this file.
 
 | Component | Use in Classy | Copyright |
 | --- | --- | --- |
-| Liquid Glass UI | the glass shaders (cross-compiled), springs, controls, action button, page lean and sweep are ported from it | Copyright (c) 2026 Bilal Abdullah GÃ¼rÅŸen |
+| Liquid Glass UI | the glass shaders (cross-compiled), springs, controls, action button, page lean and sweep are ported from it | Copyright (c) 2026 Bilal Abdullah Gürşen |
 | Distortion Waves 0.1.0 (libraries.dev/waves) | the Play buttons' ring: its timeline, particles and shaders (Glass\WaveModel.cs, shaders\wave) | Copyright (c) 2026 Jakub Antalik |
 | Vortice.Windows (Vortice.Direct3D11, DXGI, D3DCompiler, Direct3D9, DirectX, Mathematics) | Direct3D 11 access | Copyright (c) Amer Koleci and Contributors |
 | SharpGen.Runtime, SharpGen.Runtime.COM | COM interop under Vortice | (c) 2010-2017 Alexandre Mutel, 2017-2023 Jeremy Koritzinsky, 2023-2024 Amer Koleci |

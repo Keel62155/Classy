@@ -78,14 +78,14 @@ Read `include/ps5/kernel.h`, `include/ps5/mdbg.h`, `include/ps5/payload.h` and n
 
 - [ ] **Step 3: Run them to see them fail**
 
-Run: `wsl -d Ubuntu-24.04 -- bash -lc "cd /mnt/c/Users/RTX3050/Downloads/temp/scripthook-vi-ps5 && python3 -I -m unittest tests.test_self2elf -v"`
+Run: `wsl -d Ubuntu-24.04 -- bash -lc "cd USER_HOME/Downloads/temp/scripthook-vi-ps5 && python3 -I -m unittest tests.test_self2elf -v"`
 Expected: FAIL (module not found).
 
 - [ ] **Step 4: Implement `convert()`**: ELF at `0x20 + n_entries*32`; output size = max(`p_offset + p_filesz`) over phdrs; copy ELF header and phdr table; for each block entry (`props & 0x800`), segment index = `(props >> 20) & 0xFFF`, copy `filesz` bytes to that phdr's `p_offset`. Non-block entries (signature/digest blocks) are skipped.
 
 - [ ] **Step 5: Run tests to pass**, then run on the real eboot
 
-Run: `python3 -I tools/self2elf.py /mnt/c/Users/RTX3050/Downloads/eboot.bin work/game_prospero_master.elf && python3 -c "from elftools.elf.elffile import ELFFile; e=ELFFile(open('work/game_prospero_master.elf','rb')); print(e['e_entry'], e.num_segments())"`
+Run: `python3 -I tools/self2elf.py USER_HOME/Downloads/eboot.bin work/game_prospero_master.elf && python3 -c "from elftools.elf.elffile import ELFFile; e=ELFFile(open('work/game_prospero_master.elf','rb')); print(e['e_entry'], e.num_segments())"`
 Expected: tests PASS; entry `70674320` (0x4366790), 14 segments; bytes at file offset 0x4000+0x10 begin `554889e5`.
 
 - [ ] **Step 6: Checkpoint.**
